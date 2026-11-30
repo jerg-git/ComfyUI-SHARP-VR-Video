@@ -70,28 +70,31 @@ async def _next(request):
     # Long polling keeps browser timers out of the normal frame dispatch path.
     # Short requests from old viewers remain compatible.
     packed_capable = shared_worker and request.query.get("packed") == "1"
+    multiview_capable = shared_worker and request.query.get("multiview") == "1"
+    renderexp_capable = multiview_capable and request.query.get("renderexp") == "1"
     deadline = time.monotonic() + (20.0 if shared_worker and request.query.get("wait") == "1" else 0.0)
     while True:
         with _lock:
             now = time.monotonic()
             _prune_workers(now)
-            _workers[worker_id] = {"last_seen": now, "shared": shared_worker, "dedicated": dedicated, "packed": packed_capable}
+            _workers[worker_id] = {"last_seen": now, "shared": shared_worker, "dedicated": dedicated, "packed": packed_capable, "multiview": multiview_capable, "renderexp": renderexp_capable, "secondary": secondary}
             if dedicated:
                 _dedicated_seen = now
             if packed_capable:
                 _packed_seen[dedicated] = now
             prefer_dedicated = (not dedicated and shared_worker and _dedicated_seen is not None
                                 and now - _dedicated_seen < 10)
-            if not prefer_dedicated:
-                for item in _pending.values():
-                    if (shared_worker or item["job"]["node_id"] == node_id) and not item["claimed"] and not item["event"].is_set() and (not item["job"].get("packed") or packed_capable) and (not secondary or item["job"].get("parallel_workers", 1) > 1):
-                        item["claimed"] = True
-                        item["claimed_by"] = worker_id
-                        item["claimed_at"] = time.perf_counter()
-                        total, queued, active = _queue_snapshot_locked()
-                        item["active_at_claim"] = active
-                        log.debug("[SHARP VR Video] Worker %s claimed job %s (queued=%d, active=%d, total=%d, dedicated=%s, packed=%s)", worker_id[:8], item["job"]["id"][:8], queued, active, total, dedicated, packed_capable)
-                        return web.json_response({"job": item["job"]}, headers={"Cache-Control": "no-store"})
+            for item in _pending.values():
+                if prefer_dedicated and not item["job"].get("benchmark_workers"):
+                    continue
+                if (shared_worker or item["job"]["node_id"] == node_id) and not item["claimed"] and not item["event"].is_set() and (not item["job"].get("packed") or packed_capable) and (not item["job"].get("center_size") or multiview_capable) and (not item["job"].get("render_experiment") or renderexp_capable) and (not secondary or item["job"].get("parallel_workers", 1) > 1) and (not item["job"].get("benchmark_workers") or worker_id in item["job"]["benchmark_workers"]):
+                    item["claimed"] = True
+                    item["claimed_by"] = worker_id
+                    item["claimed_at"] = time.perf_counter()
+                    total, queued, active = _queue_snapshot_locked()
+                    item["active_at_claim"] = active
+                    log.debug("[SHARP VR Video] Worker %s claimed job %s (queued=%d, active=%d, total=%d, dedicated=%s, packed=%s)", worker_id[:8], item["job"]["id"][:8], queued, active, total, dedicated, packed_capable)
+                    return web.json_response({"job": item["job"]}, headers={"Cache-Control": "no-store"})
         if now >= deadline:
             return web.json_response({"job": None}, headers={"Cache-Control": "no-store"})
         transport = request.transport
@@ -103,7 +106,7 @@ async def _next(request):
         waiter = (asyncio.get_running_loop(), event)
         with _lock:
             _waiters.add(waiter)
-            if not prefer_dedicated and any(not item['claimed'] and not item['event'].is_set() and (shared_worker or item['job']['node_id']==node_id) and (not item['job'].get('packed') or packed_capable) and (not secondary or item['job'].get('parallel_workers', 1) > 1) for item in _pending.values()):
+            if any((not prefer_dedicated or item['job'].get('benchmark_workers')) and (not item['job'].get('benchmark_workers') or worker_id in item['job']['benchmark_workers']) and not item['claimed'] and not item['event'].is_set() and (shared_worker or item['job']['node_id']==node_id) and (not item['job'].get('packed') or packed_capable) and (not item['job'].get('center_size') or multiview_capable) and (not item['job'].get('render_experiment') or renderexp_capable) and (not secondary or item['job'].get('parallel_workers', 1) > 1) for item in _pending.values()):
                 event.set()
         try:
             await asyncio.wait_for(event.wait(), timeout=min(0.05, max(0.001, deadline-now)))
@@ -155,7 +158,7 @@ async def _complete(request):
     return web.json_response({"ok": True})
 
 
-_BROWSER_STAGES = ("load", "ready", "compose", "pixels", "fetch", "parse", "fast", "direct", "shared", "packed", "draw", "composite")
+_BROWSER_STAGES = ("load", "ready", "compose", "pixels", "fetch", "parse", "fast", "direct", "shared", "packed", "draw", "composite", "center_draw", "atlas", "direct_atlas", "persistent_sort", "prepare_only", "single_context", "draw_calls", "sort_worker_creations", "sort_requests", "texture_uploads", "right_texture_uploads")
 
 
 def _clean_timings(data):
@@ -249,8 +252,29 @@ def packed_browser_available():
         return now-_packed_seen.get(dedicated, -1e9) < 30
 
 
+def multiview_browser_available():
+    if os.environ.get('SHARP_VR_BROWSER_LEGACY','0') == '1':
+        return False
+    with _lock:
+        now = time.monotonic()
+        _prune_workers(now)
+        dedicated = _dedicated_seen is not None and now-_dedicated_seen < 10
+        return any(v.get('multiview') and v.get('dedicated') == dedicated and now-v['last_seen'] < 30 for v in _workers.values())
+
+
+def benchmark_worker_pool(capacity, packed=True, multiview=True, renderexp=False):
+    """Snapshot eligible workers after bootstrap; private benchmark only."""
+    with _lock:
+        now=time.monotonic(); _prune_workers(now)
+        dedicated = _dedicated_seen is not None and now-_dedicated_seen < 10
+        eligible=[(wid, v) for wid,v in _workers.items() if v.get('shared') and v.get('dedicated') == dedicated and now-v['last_seen'] < 30 and (not packed or v.get('packed')) and (not multiview or v.get('multiview')) and (not renderexp or v.get('renderexp')) and (capacity>1 or not v.get('secondary'))]
+        eligible.sort(key=lambda x:(bool(x[1].get('secondary')),x[0]))
+        return tuple(wid for wid,_ in eligible[:capacity])
+
+
 def submit_capture(ply_bytes, extrinsics, intrinsics, node_id, timeout=180, stereo=None,
-                   expected_size=None, render_size=None, parallel_workers=1):
+                   expected_size=None, render_size=None, parallel_workers=1, center_size=None,
+                   benchmark_workers=None, direct_atlas=False, render_experiment=None):
     jid = uuid.uuid4().hex
     packed = isinstance(ply_bytes, bytes) and ply_bytes.startswith(b"SVRPACK1")
     if not isinstance(ply_bytes, bytes) or not (ply_bytes.startswith(b"ply\n") or packed):
@@ -259,6 +283,23 @@ def submit_capture(ply_bytes, extrinsics, intrinsics, node_id, timeout=180, ster
     job = {"id": jid, "node_id": str(node_id), "url": url, "filename": f"{jid}.ply",
            "extrinsics": extrinsics, "intrinsics": intrinsics, "timeout": timeout,
            "stereo": stereo, "packed": packed, "parallel_workers": int(parallel_workers), "browser_fast": os.environ.get("SHARP_VR_BROWSER_LEGACY", "0") != "1"}
+    if benchmark_workers:
+        job['benchmark_workers'] = list(benchmark_workers)
+    if render_experiment is not None:
+        if render_experiment not in ('persistent','prepared','single') or not packed or not job['browser_fast'] or not stereo or stereo.get('mode')!='fixed' or stereo.get('projection')!='Parallel off-axis' or stereo.get('depth_scale')!=1 or stereo.get('splat_scale')!=1:
+            raise ValueError('Invalid browser experiment: neutral packed parallel off-axis capture required')
+        job['render_experiment']=render_experiment
+    if center_size is not None:
+        if not packed or not stereo or stereo.get('mode') != 'fixed' or stereo.get('projection') != 'Parallel off-axis' or stereo.get('depth_scale') != 1 or stereo.get('splat_scale') != 1:
+            raise ValueError('Multi-view experiment requires packed, neutral parallel off-axis rendering')
+        cw,ch = map(int, center_size)
+        ew,eh = round(intrinsics[0][2]*2),round(intrinsics[1][2]*2)
+        if not (0<cw<=ew and 0<ch<=eh and tuple(expected_size or ())==(2*ew,eh+ch)):
+            raise ValueError('Invalid multi-view atlas dimensions')
+        if 2*ew*(eh+ch)*4 > RAW_LIMIT_BYTES:
+            raise ValueError('Multi-view atlas exceeds transfer bound')
+        job['center_size'] = [cw,ch]
+        if direct_atlas: job['direct_atlas'] = True
     if render_size:
         job["render_size"] = [int(render_size[0]), int(render_size[1])]
     # Bound raw transfer size; very large frames retain the previous PNG path.

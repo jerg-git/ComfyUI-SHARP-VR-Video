@@ -1122,7 +1122,7 @@ format binary_little_endian 1.0
       }
       return new Y(count,positions,rotations,scales,new Uint8Array(colors.buffer));
     }
-    static async LoadSharpBatchPairAsync(url, detail) {
+    static async LoadSharpBatchPairAsync(url, detail, single=false) {
       const start=performance.now(), response=await rt(url,false), buffer=await response.arrayBuffer();
       const parseStart=performance.now(), data=this._DecodeSharpBatchData(buffer);
       if (!data) {
@@ -1132,9 +1132,8 @@ format binary_little_endian 1.0
         detail.fetch=(parseStart-start)/1000; detail.parse=(performance.now()-parseStart)/1000; detail.fast=0; detail.direct=0;
         return {left,right:left.clone(),shared:false};
       }
-      const left=new X(data,true), right=left.cloneSharpBatch();
-      const pair={packed:null};
-      left._sharpPackPair=right._sharpPackPair=pair;
+      const left=new X(data,true), right=single ? left : left.cloneSharpBatch();
+      if(!single){const pair={packed:null}; left._sharpPackPair=right._sharpPackPair=pair;}
       detail.fetch=(parseStart-start)/1000; detail.parse=(performance.now()-parseStart)/1000; detail.fast=1; detail.direct=1; detail.packed=new TextDecoder().decode(new Uint8Array(buffer,0,8))==='SVRPACK1'?1:0;
       return {left,right,shared:true};
     }
@@ -1404,6 +1403,18 @@ format binary_little_endian 1.0
         }
       );
     }
+  }
+  // Private browser benchmark: one-shot precise sort, generation-tagged results.
+  // No change to the regular interactive or batch worker implementation.
+  function sharpPersistentSortWorker() {
+    const src = sharpPreciseSort.toString() + "\n" + `self.onmessage = ({data:m}) => {
+      try {
+        const depthIndex = sharpPreciseSort(m.sortData, m.view);
+        self.postMessage({generation:m.generation, depthIndex}, [depthIndex.buffer]);
+      } catch (error) { self.postMessage({generation:m.generation, error:String(error.message || error)}); }
+    };`;
+    const url = URL.createObjectURL(new Blob([src], {type:'text/javascript'}));
+    try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
   }
   var lt = class {
     constructor(t, n) {
@@ -2049,6 +2060,7 @@ void main () {
         else { e.bufferData(e.ARRAY_BUFFER,w,e.STATIC_DRAW); depthBytes=w.byteLength; }
       };
       const uploadSplats = () => {
+        if(this.renderer._sharpStats)this.renderer._sharpStats.texture_uploads++;
         const d=this.renderData;
         if (this.renderer._sharpReuseSize && textureWidth===d.width && textureHeight===d.height) {
           e.texSubImage2D(e.TEXTURE_2D,0,0,0,d.width,d.height,e.RGBA_INTEGER,e.UNSIGNED_INT,d.data);
@@ -2060,14 +2072,65 @@ void main () {
       this._resize = () => {
         this._camera && (this._camera.data.setSize(i.width, i.height), this._camera.update(), A = e.getUniformLocation(this.program, "projection"), e.uniformMatrix4fv(A, false, this._camera.data.projectionMatrix.buffer), o = e.getUniformLocation(this.program, "viewport"), e.uniform2fv(o, new Float32Array([i.width, i.height])));
       };
+      let generation=0, pendingSort=null, workerPersistent=false, sortView=null, sortInFlight=false;
+      this._sharpSortError=null;
+      const resetSort = () => {
+        generation++; pendingSort=null; sortView=null; sortInFlight=false;
+        this._depthIndex=new Uint32Array(); this._sharpSortError=null;
+      };
       const k = () => {
-        this._worker = Vt(), this._worker.onmessage = (V) => {
+        const persistent=!!(this.renderer._sharpPersistentSort && this.renderer._sharpPreciseSort);
+        resetSort();
+        if (persistent && workerPersistent && this._worker) return;
+        this._worker?.terminate();
+        workerPersistent=persistent;
+        this._worker=persistent ? sharpPersistentSortWorker() : Vt();
+        if(this.renderer._sharpStats)this.renderer._sharpStats.sort_worker_creations++;
+        this._worker.onerror=(ev)=>{if(workerPersistent){this._sharpSortError=String(ev.message || 'Precise worker failed');if(window.__sharpBatchEventRendering)window.dispatchEvent(new Event('sharp-render-progress'));}};
+        this._worker.onmessage = (V) => {
+          if (persistent && V.data.generation!==generation) return;
+          if (persistent) sortInFlight=false;
+          if (persistent && V.data.error) this._sharpSortError=V.data.error;
           if (V.data.depthIndex) {
             const { depthIndex: w } = V.data;
-            this._depthIndex = w, uploadDepth(w);
-            if (this.renderer._sharpBatch && window.__sharpBatchEventRendering) window.dispatchEvent(new Event("sharp-render-progress"));
+            this._depthIndex = w; uploadDepth(w);
           }
+          if (this.renderer._sharpBatch && window.__sharpBatchEventRendering) window.dispatchEvent(new Event("sharp-render-progress"));
         };
+      };
+      const requestSort=()=>{
+        if(this.renderer._sharpSkipSort) return;
+        const view=this._camera.data.viewMatrix.buffer;
+        if(workerPersistent){
+          if(!pendingSort && !sortInFlight && sortView && !Array.from(view).every((v,j)=>v===sortView[j])) {
+            // A genuinely different pose within this geometry needs its own sort.
+            const d=this.renderData;
+            pendingSort={positions:d.positions.slice(), transforms:d.transforms.slice(), transformIndices:d.transformIndices.slice(),vertexCount:d.vertexCount};
+            generation++;this._depthIndex=new Uint32Array();
+          }
+          if(pendingSort && !sortInFlight){
+            const data=pendingSort;pendingSort=null;sortInFlight=true;sortView=Array.from(view);
+            if(this.renderer._sharpStats)this.renderer._sharpStats.sort_requests++;
+            this._worker.postMessage({generation,sortData:data,view:sortView},[data.positions.buffer,data.transforms.buffer,data.transformIndices.buffer]);
+          }
+        } else {if(this.renderer._sharpStats)this.renderer._sharpStats.sort_requests++;this._worker?.postMessage({viewProj:this._camera.data.viewProj.buffer,preciseView:this.renderer._sharpPreciseSort ? view : null});}
+      };
+      // Keep the initialized scene/program, textures and sorted indices while
+      // drawing another parallel camera. Never invoke ShaderProgram.render,
+      // which disposes the entire program on a camera object change.
+      this.sharpDrawView=(camera)=>{
+        if(!this._initialized || !this.renderData || this.renderData.updating || this.renderData.dataChanged || this.renderData.needsRebuild || this.depthIndex.length!==this.renderData.vertexCount || !this.depthIndex.length) throw Error('Single-context draw without ready geometry');
+        const old=this._camera, skip=this.renderer._sharpSkipSort, prepare=this.renderer._sharpPrepareOnly;
+        old.update();camera.update();
+        const a=sortView || old.data.viewMatrix.buffer,b=camera.data.viewMatrix.buffer;
+        if([2,6,10,14].some(j=>Math.abs(a[j]-b[j])>1e-6))throw Error('Single-context draw requires parallel depth axis');
+        try {
+          e.useProgram(this.program);this._camera=camera;this.renderer._sharpSkipSort=true;this.renderer._sharpPrepareOnly=false;
+          this._resize(); e.uniform2fv(s,new Float32Array([camera.data.fx,camera.data.fy])); this._render();
+        } finally {
+          this._camera=old;this.renderer._sharpSkipSort=skip;this.renderer._sharpPrepareOnly=prepare;
+          this._resize();e.uniform2fv(s,new Float32Array([old.data.fx,old.data.fy]));
+        }
       };
       this._initialize = () => {
         if (!this._scene || !this._camera) {
@@ -2094,13 +2157,14 @@ void main () {
         const w = V;
         w.object instanceof X && this._renderData && this._renderData.markDirty(w.object);
       }, M = () => {
-        this._renderData?.dispose(), this._renderData = new Ut(this._scene), this._worker?.terminate(), this._depthIndex = new Uint32Array(), k();
+        this._renderData?.dispose(), this._renderData = new Ut(this._scene), k();
       };
       this._render = () => {
         if (!this._scene || !this._camera || !this.renderData) {
           console.error("Cannot render without scene and camera");
           return;
         }
+        if(this.renderer._sharpPrepareOnly && this.renderData.updating) return;
         if (this.renderData.needsRebuild && this.renderData.rebuild(), this.renderData.dataChanged || this.renderData.transformsChanged || this.renderData.colorTransformsChanged) {
           this.renderData.dataChanged && (e.activeTexture(e.TEXTURE0), e.bindTexture(e.TEXTURE_2D, this.splatTexture), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_WRAP_S, e.CLAMP_TO_EDGE), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_WRAP_T, e.CLAMP_TO_EDGE), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_MIN_FILTER, e.NEAREST), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_MAG_FILTER, e.NEAREST), uploadSplats()), this.renderData.transformsChanged && (e.activeTexture(e.TEXTURE1), e.bindTexture(e.TEXTURE_2D, c), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_WRAP_S, e.CLAMP_TO_EDGE), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_WRAP_T, e.CLAMP_TO_EDGE), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_MIN_FILTER, e.NEAREST), e.texParameteri(e.TEXTURE_2D, e.TEXTURE_MAG_FILTER, e.NEAREST), e.texImage2D(
             e.TEXTURE_2D,
@@ -2145,24 +2209,15 @@ void main () {
           ));
           // Batch captures must not reuse a sort result from older geometry.
           if (this.renderer._sharpBatch) {
-            this._worker?.terminate();
-            this._depthIndex = new Uint32Array();
             k();
           }
           const V = new Float32Array(this.renderData.positions.slice().buffer), w = new Float32Array(this.renderData.transforms.slice().buffer), P = new Uint32Array(this.renderData.transformIndices.slice().buffer);
-          this._worker?.postMessage(
-            {
-              sortData: {
-                positions: V,
-                transforms: w,
-                transformIndices: P,
-                vertexCount: this.renderData.vertexCount
-              }
-            },
-            [V.buffer, w.buffer, P.buffer]
-          ), this.renderData.dataChanged = false, this.renderData.transformsChanged = false, this.renderData.colorTransformsChanged = false;
+          const sortData={positions:V,transforms:w,transformIndices:P,vertexCount:this.renderData.vertexCount};
+          if(workerPersistent) pendingSort=sortData;
+          else this._worker?.postMessage({sortData},[V.buffer,w.buffer,P.buffer]);
+          this.renderData.dataChanged = false; this.renderData.transformsChanged = false; this.renderData.colorTransformsChanged = false;
         }
-        this._camera.update(), this._worker?.postMessage({ viewProj: this._camera.data.viewProj.buffer, preciseView: this.renderer._sharpPreciseSort ? this._camera.data.viewMatrix.buffer : null }), e.viewport(0, 0, i.width, i.height), e.clearColor(0, 0, 0, 0), e.clear(e.COLOR_BUFFER_BIT), e.disable(e.DEPTH_TEST), e.enable(e.BLEND), e.blendFuncSeparate(e.ONE_MINUS_DST_ALPHA, e.ONE, e.ONE_MINUS_DST_ALPHA, e.ONE), e.blendEquationSeparate(e.FUNC_ADD, e.FUNC_ADD), e.uniformMatrix4fv(A, false, this._camera.data.projectionMatrix.buffer), e.uniformMatrix4fv(r, false, this._camera.data.viewMatrix.buffer), e.bindBuffer(e.ARRAY_BUFFER, W), e.vertexAttribPointer(B, 2, e.FLOAT, false, 0, 0), e.bindBuffer(e.ARRAY_BUFFER, Z), (this.renderer._sharpReuseSize && this.depthIndex.length > 0 ? undefined : uploadDepth(this.depthIndex)), e.vertexAttribIPointer(C, 1, e.INT, 0, 0), e.vertexAttribDivisor(C, 1), e.drawArraysInstanced(e.TRIANGLE_FAN, 0, 4, this.depthIndex.length);
+        this._camera.update(); requestSort(); if(this.renderer._sharpPrepareOnly) return; if(this.renderer._sharpStats)this.renderer._sharpStats.draw_calls++; e.viewport(0, 0, i.width, i.height), e.clearColor(0, 0, 0, 0), e.clear(e.COLOR_BUFFER_BIT), e.disable(e.DEPTH_TEST), e.enable(e.BLEND), e.blendFuncSeparate(e.ONE_MINUS_DST_ALPHA, e.ONE, e.ONE_MINUS_DST_ALPHA, e.ONE), e.blendEquationSeparate(e.FUNC_ADD, e.FUNC_ADD), e.uniformMatrix4fv(A, false, this._camera.data.projectionMatrix.buffer), e.uniformMatrix4fv(r, false, this._camera.data.viewMatrix.buffer), e.bindBuffer(e.ARRAY_BUFFER, W), e.vertexAttribPointer(B, 2, e.FLOAT, false, 0, 0), e.bindBuffer(e.ARRAY_BUFFER, Z), (this.renderer._sharpReuseSize && this.depthIndex.length > 0 ? undefined : uploadDepth(this.depthIndex)), e.vertexAttribIPointer(C, 1, e.INT, 0, 0), e.vertexAttribDivisor(C, 1), e.drawArraysInstanced(e.TRIANGLE_FAN, 0, 4, this.depthIndex.length);
       }, this._dispose = () => {
         if (!this._scene || !this._camera || !this.renderData) {
           console.error("Cannot dispose without scene and camera");
@@ -2171,7 +2226,7 @@ void main () {
         this._scene.removeEventListener("objectAdded", f), this._scene.removeEventListener("objectRemoved", H);
         for (const V of this._scene.objects)
           V instanceof X && V.removeEventListener("objectChanged", L);
-        this._worker?.terminate(), this.renderData.dispose(), e.deleteTexture(this.splatTexture), e.deleteTexture(c), e.deleteTexture(p), e.deleteBuffer(Z), e.deleteBuffer(W);
+        this._worker?.terminate(), this._worker=null, this.renderData.dispose(), e.deleteTexture(this.splatTexture), e.deleteTexture(c), e.deleteTexture(p), e.deleteBuffer(Z), e.deleteBuffer(W);
       }, this._setOutlineThickness = (V) => {
         this._outlineThickness = V, this._initialized && e.uniform1f(F, V);
       }, this._setOutlineColor = (V) => {

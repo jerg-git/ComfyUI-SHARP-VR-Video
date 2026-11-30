@@ -15,7 +15,7 @@ const EXTENSION_FOLDER = (() => {
 
 console.log("[Gaussian Stereo] Loading extension...");
 
-const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-release-030`;
+const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-040`;
 function startSharedRenderer(secondary = false) {
     // This belongs to the document, not to a graph or a DOM widget.
     const id = secondary ? 'sharp-vr-video-shared-renderer-2' : 'sharp-vr-video-shared-renderer';
@@ -59,6 +59,27 @@ app.registerExtension({
                 for (const [name, aliases] of Object.entries(migrations)) {
                     const widget = this.widgets?.find(w => w.name === name);
                     if (widget && Object.hasOwn(aliases, widget.value)) widget.value = aliases[widget.value];
+                }
+                if (nodeData.name === "SharpVRVideoBatch") {
+                    const widget = this.widgets?.find(w => w.name === "stabilization_strength");
+                    if (widget) {
+                        widget.label = "Temporal Detail Stabilization";
+                        const saved = arguments[0];
+                        const index = this.widgets.indexOf(widget);
+                        const named = saved?.widgets_values_named;
+                        const values = saved?.widgets_values;
+                        // Old graphs omit this appended widget; do not silently change their behavior.
+                        // New nodes use the server's On default. Preserve explicitly saved Off/On.
+                        if (Array.isArray(values) && index >= 0 && index < values.length && values[index] != null) {
+                            widget.value = Boolean(Number(values[index]));
+                        } else if (named && Object.hasOwn(named, widget.name)) {
+                            widget.value = Boolean(Number(named[widget.name]));
+                        } else if (Array.isArray(values)) {
+                            widget.value = false;
+                        } else {
+                            widget.value = Boolean(Number(widget.value));
+                        }
+                    }
                 }
                 return result;
             };
@@ -304,6 +325,8 @@ app.registerExtension({
             const oldCreated = nodeType.prototype.onNodeCreated;
             nodeType.prototype.onNodeCreated = function() {
                 const r = oldCreated ? oldCreated.apply(this, arguments) : undefined;
+                const stabilization = this.widgets?.find(w => w.name === "stabilization_strength");
+                if (stabilization) stabilization.label = "Temporal Detail Stabilization";
                 // Presets are one-shot widget assignments, not backend constraints.
                 // Do not apply during creation/configuration: saved edits must survive reload.
                 const presetValues = {

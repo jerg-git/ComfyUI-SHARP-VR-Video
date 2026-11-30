@@ -384,6 +384,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                     "tooltip": "Used only when output_resolution is Custom. Aspect ratio is preserved automatically."}),
                 "render_workers": ("COMBO", {"options": ["2 (default)", "1 (compatibility)"], "default": "2 (default)",
                     "tooltip": "Two permits two simultaneous stereo frame jobs with automatic embedded workers; inference stays single-frame. More GPU/RAM usage. Use 1 for compatibility."}),
+                "stabilization_strength": ("BOOLEAN", {"default":True,"display_name":"Temporal Detail Stabilization","label_on":"On","label_off":"Off", "tooltip": "Reduces fine-detail stereoscopic jitter. Automatically calibrates once per video. Turn Off for faster conversion or non-neutral camera settings."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"}}
     RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT")
@@ -412,7 +413,8 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                   camera_orbit_yaw_mode="Fixed", camera_orbit_yaw_pattern=DEFAULT_CAMERA_PATTERN,
                   camera_orbit_pitch_mode="Fixed", camera_orbit_pitch_pattern=DEFAULT_CAMERA_PATTERN,
                   video_info=None, audio=None, fallback_fps=24.0, prompt=None, meta_batch=None,
-                  output_resolution="Source", custom_output_height=2160, render_workers="2 (default)"):
+                  output_resolution="Source", custom_output_height=2160, render_workers="2 (default)",
+                  stabilization_strength=False):  # Missing legacy API input remains Off.
         import io
         import time
         import numpy as np
@@ -424,6 +426,8 @@ class SharpVRVideoBatch(GaussianStereoPreview):
         from .sharp_inference import video_inference_frames, clear_video_batch_cache
         from .batch_bridge import submit_capture, finish_capture, cancel_capture, packed_browser_available, RAW_LIMIT_BYTES
         from collections import deque
+        from . import stabilization as stab
+        from .batch_bridge import multiview_browser_available, benchmark_worker_pool
         import os
 
         if getattr(image, "ndim", None) != 4 or image.shape[0] < 1 or image.shape[-1] != 3:
@@ -443,6 +447,12 @@ class SharpVRVideoBatch(GaussianStereoPreview):
             "orbit_pitch_deg": camera_motion_keys(camera_orbit_pitch_mode, camera_orbit_pitch_pattern, ORBIT_MOTION_PATTERNS),
         }
         animated = {key: keys for key, keys in motion.items() if len(keys) > 1}
+        # Preserve the saved widget slot/name; historical nonzero strengths migrate to On.
+        strength = 100 if bool(stabilization_strength) else 0
+        stabilize = strength > 0 and stereo["baseline_m"] > 0
+        neutral = stab.eligible(stereo) and not animated
+        if stabilize and not neutral:
+            raise ValueError("Stereo stabilization currently supports fixed neutral Parallel off-axis only; turn stabilization Off for other camera settings")
         from .video_audio import AudioSourceError, meta_timeline, resolve_video_audio
         import logging
         offset, timeline_count, final = 0, count, True
@@ -474,7 +484,15 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 logging.warning("[SHARP VR Video] Meta Batch timeline unavailable (%s); using fixed camera targets", str(exc) if isinstance(exc, AudioSourceError) else type(exc).__name__)
                 animated = {}
                 timeline_valid = False
+        if stabilize and not timeline_valid:
+            stab.discard_state(meta_batch, unique_id)
+            raise RuntimeError("Stereo stabilization requires a verified Meta Batch timeline; restart the video queue")
+        if not stabilize:
+            stab.discard_state(meta_batch, unique_id)
         out = None
+        engine = processor = None
+        center_dims = None
+        signature = None
         totals = dict(reconstruct=0.0, export=0.0, browser=0.0, decode=0.0, total=0.0)
         reconstruction_stages = dict(input_model=0.0, encode=0.0, decode=0.0, unproject=0.0)
         reconstruction_samples = 0
@@ -508,12 +526,22 @@ class SharpVRVideoBatch(GaussianStereoPreview):
         batch_started = time.perf_counter()
         wait_total = 0.0
 
+        def write_stabilized(i, arr):
+            nonlocal out
+            if out is None:
+                out = torch.empty((count, output_height, sbs_width, 3), dtype=torch.float32, device="cpu")
+            np.divide(arr, np.float32(255.0), out=out[i].numpy(), dtype=np.float32)
+            progress.update(1)
+            console_progress.update(1)
+
         def collect(ticket, i):
             nonlocal out, raw_frames, browser_samples, load_samples, warm_started, warm_count, active_peak, concurrent_claims
             nonlocal load_fetch, load_parse, load_total, fast_count, direct_count, shared_count, packed_count, wait_total
             browser_timings = {}
             waiting = time.perf_counter()
             captured = finish_capture(ticket, browser_timings)
+            if optimized and browser_timings.get("single_context") != 1:
+                raise RuntimeError("Renderer did not execute single-context capture; reload ComfyUI or set SHARP_VR_SINGLE_CONTEXT=0")
             decoded_started = time.perf_counter()
             wait_total += decoded_started - waiting
             for key in capture_detail:
@@ -525,7 +553,11 @@ class SharpVRVideoBatch(GaussianStereoPreview):
             simultaneous = browser_timings.get("active_at_claim", 1)
             active_peak = max(active_peak, simultaneous)
             concurrent_claims += int(simultaneous > 1)
-            if isinstance(captured, tuple):
+            if stabilize:
+                cw,ch = center_dims
+                center, arr = stab.rgb_atlas(captured, output_width, output_height, cw,ch)
+                raw_frames += int(isinstance(captured,tuple))
+            elif isinstance(captured, tuple):
                 raw, w, h = captured
                 if (w, h) != (sbs_width, output_height):
                     raise ValueError(f"Unexpected RGBA size: {w}x{h}; expected {sbs_width}x{output_height}")
@@ -549,13 +581,16 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 direct_count += browser_timings.get("direct", 0)
                 shared_count += browser_timings.get("shared", 0)
                 packed_count += browser_timings.get("packed", 0)
-            if out is None:
+            if stabilize:
+                source = (np.clip(np.nan_to_num(image[i].detach().cpu().numpy(),nan=0,posinf=1,neginf=0),0,1)*255).astype(np.uint8)
+                processor.submit(i,source,center,arr)
+            elif out is None:
                 out = torch.empty((count, output_height, sbs_width, 3), dtype=torch.float32, device="cpu")
-            if isinstance(captured, tuple):
+            if not stabilize and isinstance(captured, tuple):
                 # Convert directly into the final CPU IMAGE tensor; avoid a
                 # temporary RGB float array and an additional full-frame copy.
                 np.divide(arr, np.float32(255.0), out=out[i].numpy(), dtype=np.float32)
-            else:
+            elif not stabilize:
                 out[i].copy_(torch.from_numpy(arr))
             totals["browser"] += browser_timings["roundtrip"]
             decode_elapsed = time.perf_counter() - decoded_started
@@ -566,8 +601,9 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 warm_count += 1
             if i == 4:
                 warm_started = time.perf_counter()
-            progress.update(1)
-            console_progress.update(1)
+            if not stabilize:
+                progress.update(1)
+                console_progress.update(1)
 
         from .display_awake import display_awake
         render_succeeded = False
@@ -575,8 +611,42 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                   dynamic_ncols=True, mininterval=0.1) as console_progress:
             try:
                 packed_video = (stereo.get('depth_scale') == 1 and stereo.get('splat_scale') == 1 and packed_browser_available())
+                # Capability-gated promotion; old or unsupported renderers keep stock path.
+                optimized = bool(neutral and packed_video and os.environ.get('SHARP_VR_SINGLE_CONTEXT','1') != '0' and benchmark_worker_pool(capacity,True,True,True))
+                if stabilize:
+                    if not packed_video or not multiview_browser_available():
+                        raise RuntimeError('Stereo stabilization requires a current packed multi-view renderer. Restart ComfyUI and reload its main page, or disable stabilization.')
                 from .sharp_rtx_test import resolve_batch_backend
                 batch_model = resolve_batch_backend(model, meta_batch, unique_id, offset, timeline_valid)
+                if stabilize:
+                    from . import stabilization_tuning as tuning
+                    signature=(width,height,output_width,output_height,strength,focal_length_mm,tuple(sorted(stereo.items())))
+                    def new_engine():
+                        def probe_submit(geometry,size,timeout):
+                            ply,ext,intr,_=geometry
+                            ext_data=self._validate_matrix(ext,"extrinsics",4,4)
+                            intr_data=scale_render_intrinsics(self._validate_matrix(intr,"intrinsics",3,3),width,height,output_width,output_height)
+                            opts=dict(center_size=size,expected_size=(sbs_width,output_height+size[1]),parallel_workers=capacity)
+                            if optimized:opts['render_experiment']='single'
+                            return submit_capture(ply,ext_data,intr_data,node_id=unique_id,timeout=min(float(frame_timeout_seconds),timeout),stereo=stereo,**opts)
+                        def probe_finish(ticket,stats):
+                            try:result=finish_capture(ticket,stats)
+                            except RuntimeError as exc:
+                                if "timed out" in str(exc).lower():raise TimeoutError(str(exc)) from exc
+                                raise
+                            if optimized and stats.get('single_context')!=1:raise RuntimeError('Renderer did not execute single-context calibration')
+                            return result
+                        plan=tuning.tune(image,output_width,output_height,capacity,RAW_LIMIT_BYTES,
+                            lambda sample:video_inference_frames(batch_model,sample,focal_length_mm,packed_video=packed_video),
+                            probe_submit,probe_finish,cancel_capture,comfy.model_management.throw_exception_if_processing_interrupted)
+                        return stab.candidate(output_width,output_height,strength,size=plan.size,mode=plan.mode)
+                    engine=stab.take_state(meta_batch,unique_id,offset,signature,new_engine)
+                    center_dims=engine.size
+                    logging.getLogger(__name__).info('[SHARP VR Video] Stabilization reference: %dx%d (%d pixels; %s)', *center_dims,center_dims[0]*center_dims[1], 'locked from first chunk' if offset else 'locked for video')
+                    logging.getLogger(__name__).info("[SHARP VR Video] Stabilization backend: %s (actual=%s)", engine.execution_mode,engine.accel.device)
+                    processor=stab.OrderedProcessor(engine,write_stabilized,comfy.model_management.throw_exception_if_processing_interrupted,2 if overlap else 0)
+                logging.getLogger(__name__).info('[SHARP VR Video] Renderer=%s; stabilization=%s', 'single-context' if optimized else 'compatible','On' if stabilize else 'Off')
+                batch_started = time.perf_counter()  # Report conversion separately from calibration/startup.
                 frames = video_inference_frames(batch_model, image, focal_length_mm, packed_video=packed_video)
                 for i, (ply, ext, intr, timings) in enumerate(frames):
                     comfy.model_management.throw_exception_if_processing_interrupted()
@@ -605,9 +675,12 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                             old_index, old_ticket = pending.popleft()
                             collect(old_ticket, old_index)
                         comfy.model_management.throw_exception_if_processing_interrupted()
+                        capture_opts = dict(expected_size=(sbs_width,output_height),parallel_workers=capacity)
+                        if optimized: capture_opts['render_experiment']='single'
+                        if stabilize:
+                            capture_opts.update(center_size=center_dims,expected_size=(sbs_width,output_height+center_dims[1]))
                         ticket = submit_capture(ply, ext_data, intr_data, node_id=unique_id,
-                                                 timeout=int(frame_timeout_seconds), stereo=frame_stereo,
-                                                 expected_size=(sbs_width, output_height), parallel_workers=capacity)
+                                                 timeout=int(frame_timeout_seconds), stereo=frame_stereo, **capture_opts)
                         pending.append((i, ticket))
                     finally:
                         del ply
@@ -617,6 +690,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 while pending:
                     old_index, old_ticket = pending.popleft()
                     collect(old_ticket, old_index)
+                if processor: processor.drain()
                 render_succeeded = True
             finally:
                 while pending:
@@ -624,6 +698,10 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                     cancel_capture(old_ticket)
                 if 'frames' in locals():
                     frames.close()
+                if processor: processor.close()
+                if engine and not render_succeeded:
+                    engine.close(); engine=None
+                if not render_succeeded: stab.discard_state(meta_batch,unique_id)
                 try:
                     from .sharp_rtx_test import finish_batch_backend
                     finish_batch_backend(meta_batch, unique_id, final or not timeline_valid or not render_succeeded)
@@ -631,6 +709,10 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 except Exception:
                     logging.getLogger(__name__).warning("[SHARP VR Video] Chunk cache cleanup failed", exc_info=True)
         totals["total"] = time.perf_counter() - batch_started
+        if processor:
+            logging.getLogger(__name__).info("[SHARP VR Video] Stabilization: %d frames, %.3f s/frame worker time (overlapped); strength=%d%%", processor.completed, processor.seconds / max(1,processor.completed), strength)
+            n=max(1,processor.completed)
+            logging.getLogger(__name__).info("[SHARP VR Video] Stabilization detail (s/frame): %s; accelerator=%s; %s", ", ".join(f"{k}={v/n:.3f}" for k,v in processor.stages.items()),processor.engine.accel.device, ", ".join(f"{k}={(v-processor.accel_start.get(k,0.))/n:.3f}" for k,v in processor.engine.accel.seconds.items()))
         logging.getLogger(__name__).info(
             "[SHARP VR Video] Pipeline: %s; exposed browser wait=%.3f s/frame (stage times may overlap)",
             f"{capacity} render job(s) in flight" if overlap else "serial", wait_total / count)
@@ -669,8 +751,18 @@ class SharpVRVideoBatch(GaussianStereoPreview):
             logging.getLogger(__name__).warning("[SHARP VR Video] Two-worker mode did not observe simultaneous claims; keep the ComfyUI page visible or use two dedicated renderer windows. Rendering can continue with one worker.")
         if warm_count and warm_started is not None:
             logging.getLogger(__name__).info("[SHARP VR Video] Warm detail (exclude first 5 frames; %d frames): reconstruct=%.3f, export=%.3f, browser=%.3f, pixels+tensor=%.3f, completion interval=%.3f s/frame", warm_count, *(warm_totals[k]/warm_count for k in ("reconstruct", "export", "browser", "decode")), (batch_started + totals["total"] - warm_started)/warm_count)
-        output_audio, fps = resolve_video_audio(video_info, audio, prompt, unique_id, count, fallback_fps,
-                                                meta_batch, timeline_count if meta_batch is not None and timeline_valid else None)
+        try:
+            output_audio, fps = resolve_video_audio(video_info, audio, prompt, unique_id, count, fallback_fps,
+                                                    meta_batch, timeline_count if meta_batch is not None and timeline_valid else None)
+        except BaseException:
+            if engine: engine.close()
+            stab.discard_state(meta_batch,unique_id)
+            finish_batch_backend(meta_batch,unique_id,True)
+            raise
+        if engine:
+            if meta_batch is not None and not final:
+                stab.put_state(meta_batch,unique_id,offset+count,signature,engine)
+            else: engine.close()
         if meta_batch is not None:
             logging.getLogger(__name__).info(
                 "[SHARP VR Video] Meta Batch output: %d frames, %.6g fps, audio=%s, final=%s",

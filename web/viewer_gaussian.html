@@ -206,7 +206,7 @@
     </div>
 
     <!-- Load bundled gsplat.js -->
-    <script src="./js/gsplat-bundle.js?v=sharp-resolution-212"></script>
+    <script src="./js/gsplat-bundle.js?v=sharp-040-rc1"></script>
 
     <script type="module">
         // Use the globally exported GSPLAT
@@ -1107,11 +1107,11 @@
 
                 // Load PLY directly from URL — gsplat.js streams it
                 if (fastNeutral) {
-                    const pair = await SPLAT.PLYLoader.LoadSharpBatchPairAsync(url, detail);
+                    const pair = await SPLAT.PLYLoader.LoadSharpBatchPairAsync(url, detail, singleCapture);
                     currentSplat = pair.left; currentSplatRight = pair.right;
                     if (pair.shared) {
                         scene.replaceSharpBatchObject(currentSplat);
-                        sceneRight.replaceSharpBatchObject(currentSplatRight);
+                        if (!singleCapture) sceneRight.replaceSharpBatchObject(currentSplatRight);
                         detail.shared=1;
                     } else {
                         scene._sharpBatchFast = sceneRight._sharpBatchFast = false;
@@ -1325,7 +1325,7 @@
             applyPendingSplatAdjustments();
             renderer.render(scene, cameraLeft);
             updateFocalUniform(renderer, cameraLeft);
-            if (isStereoEnabled()) {
+            if (isStereoEnabled() && !singleCapture) {
                 rendererRight.render(sceneRight, cameraRight);
                 updateFocalUniform(rendererRight, cameraRight);
             }
@@ -1728,6 +1728,8 @@
         // PLY parsing is not the same as GPU readiness: wait for both gsplat
         // packing/sorting workers to return indices before capturing the canvases.
         let batchBusy = false;
+        let singleCapture = false;
+        let reusableCaptureCanvas = null;
         function configureBatchStereo(stereo) {
             batchStereo = stereo || null;
             const fixed = batchStereo?.mode === 'fixed';
@@ -1775,18 +1777,31 @@
                 document.getElementById('controlsBar').style.pointerEvents = 'none';
                 const fastNeutral = !!(isSharedWorker && job.browser_fast && job.stereo?.depth_scale === 1 && job.stereo?.splat_scale === 1 && typeof SPLAT.PLYLoader.LoadSharpBatchPairAsync === 'function');
                 renderer._sharpReuseSize = rendererRight._sharpReuseSize = fastNeutral;
+                const counters=()=>({texture_uploads:0,sort_worker_creations:0,sort_requests:0,draw_calls:0});
+                renderer._sharpStats=counters();rendererRight._sharpStats=counters();
+                const renderMode=job.render_experiment || 'legacy';
+                const experimental=renderMode!=='legacy';
+                const persistent=experimental && fastNeutral && job.stereo?.mode==='fixed' && job.stereo?.projection==='Parallel off-axis';
+                if (experimental && (!persistent || !['persistent','prepared','single'].includes(renderMode))) throw Error('Browser optimization requires neutral packed parallel off-axis capture');
+                singleCapture=renderMode==='single';
+                if(singleCapture && typeof renderer.renderProgram.sharpDrawView!=='function')throw Error('Stale renderer bundle; reload browser');
+                const prepare=renderMode==='prepared' || singleCapture;
+                renderer._sharpPersistentSort=rendererRight._sharpPersistentSort=persistent;
+                renderer._sharpPrepareOnly=rendererRight._sharpPrepareOnly=prepare;
                 viewMode.checked = true;
                 updateViewMode();
                 smoothedStereoIntensity = Number(stereoSlider.value) || 0;
                 const tLoad = performance.now();
                 const loadDetail = {};
                 await loadPLYFromURL(job.url, job.filename, job.extrinsics, job.intrinsics, true, loadDetail, fastNeutral);
+                if(experimental && (!loadDetail.shared || !loadDetail.packed))throw Error("Experimental capture did not load packed shared geometry");
                 const tReady = performance.now();
                 // Loading resets the multipliers: reapply immediately, every frame.
                 applyBatchGeometrySettings();
                 const ready = (r) => {
                     const p = r.renderProgram;
                     const d = p?.renderData;
+                    if(p?._sharpSortError && persistent)throw Error(p._sharpSortError);
                     return d && d.vertexCount > 0 && !d.updating && !d.needsRebuild &&
                         !d.dataChanged && p.depthIndex?.length === d.vertexCount;
                 };
@@ -1794,13 +1809,13 @@
                 // only a watchdog for unexpected lost messages/context loss.
                 while (true) {
                     if (performance.now() >= deadline) throw new Error('Timed out waiting for both Gaussian sorting workers');
-                    if (renderer.gl.isContextLost() || rendererRight.gl.isContextLost()) throw new Error('WebGL context lost');
+                    if (renderer.gl.isContextLost() || (!singleCapture && rendererRight.gl.isContextLost())) throw new Error('WebGL context lost');
                     let wake, timer;
                     const event = new Promise(resolve => { wake = resolve; });
                     window.addEventListener('sharp-render-progress', wake);
                     try {
                         renderStereoNow();
-                        if (!pendingLeftAdjustment && !pendingRightAdjustment && ready(renderer) && ready(rendererRight)) break;
+                        if (!pendingLeftAdjustment && !pendingRightAdjustment && ready(renderer) && (singleCapture || ready(rendererRight))) break;
                         timer = setTimeout(wake, 1000);
                         await event;
                     } finally {
@@ -1810,12 +1825,91 @@
                 }
                 // Draw with the now-current focal uniforms and sorted indices.
                 const tCompose = performance.now();
-                renderStereoNow();
+                renderer._sharpPrepareOnly=rendererRight._sharpPrepareOnly=false;
+                // Use the exact pose whose generation has just completed. No
+                // extra controls update or redundant sort request before draw.
+                if(persistent){
+                    updateFocalUniform(renderer,cameraLeft);
+                    renderer.render(scene,cameraLeft);
+                    if(!singleCapture){updateFocalUniform(rendererRight,cameraRight);rendererRight.render(sceneRight,cameraRight);}
+                } else renderStereoNow();
                 const tDraw = performance.now();
-                const finalCanvas = composeStereoCanvas();
+                // Experimental direct atlas: composite the two original WebGL
+                // canvases straight into the opaque atlas, avoiding an extra full-size copy.
+                let finalCanvas;
+                const directAtlas = Boolean(job.center_size && job.direct_atlas && isSharedWorker && !singleCapture);
+                if(singleCapture){
+                    const ew=canvas.width,eh=canvas.height,ch=job.center_size?.[1] || 0;
+                    finalCanvas=reusableCaptureCanvas ||= document.createElement('canvas');
+                    if(finalCanvas.width!==2*ew || finalCanvas.height!==eh+ch){finalCanvas.width=2*ew;finalCanvas.height=eh+ch;}
+                    const ctx=finalCanvas.getContext('2d');
+                    ctx.fillStyle=currentBackgroundColor;ctx.fillRect(0,0,finalCanvas.width,finalCanvas.height);
+                    ctx.drawImage(canvas,0,0);
+                    renderer.renderProgram.sharpDrawView(cameraRight);
+                    ctx.drawImage(canvas,ew,0);
+                } else if (directAtlas) {
+                    const [cw,ch] = job.center_size;
+                    finalCanvas = document.createElement('canvas');
+                    finalCanvas.width = canvas.width + canvasRight.width;
+                    finalCanvas.height = canvas.height + ch;
+                    const ctx = finalCanvas.getContext('2d');
+                    ctx.fillStyle = currentBackgroundColor;
+                    ctx.fillRect(0,0,finalCanvas.width,finalCanvas.height);
+                    ctx.drawImage(canvas,0,0);
+                    ctx.drawImage(canvasRight,canvas.width,0);
+                } else finalCanvas = composeStereoCanvas();
+                let centerDraw = 0, atlasSeconds = 0;
+                if (job.center_size) {
+                    if (!fastNeutral || !isSharedWorker || job.stereo?.projection !== 'Parallel off-axis') throw new Error('Multi-view requires neutral fast parallel renderer');
+                    const [cw,ch] = job.center_size;
+                    const ew = canvas.width, eh = canvas.height;
+                    if (!(Number.isInteger(cw) && Number.isInteger(ch) && cw > 0 && ch > 0 && cw <= ew && ch <= eh && finalCanvas.width === 2*ew && finalCanvas.height === (directAtlas || singleCapture ? eh+ch : eh))) throw new Error('Invalid multi-view dimensions');
+                    const oldStereo = batchStereo;
+                    const oldFx = camera.data.fx, oldFy = camera.data.fy;
+                    const tc = performance.now();
+                    try {
+                        // Parallel off-axis translations preserve camera direction and depth ordering.
+                        // Reuse the already loaded left scene and its precise sorted indices.
+                        batchStereo = {...oldStereo,baseline_m:0};
+                        camera.data.fx = oldFx*cw/ew;
+                        camera.data.fy = oldFy*ch/eh;
+                        renderer.setSize(cw,ch);
+                        syncStereoCameras();
+                        // Ensure the updated focal uniform is present before drawing the center.
+                        updateFocalUniform(renderer,cameraLeft);
+                        if(persistent)renderer._sharpSkipSort=true;
+                        renderer.render(scene,cameraLeft);
+                        renderer._sharpSkipSort=false;
+                        updateFocalUniform(renderer,cameraLeft);
+                        if (renderer.gl.isContextLost()) throw new Error('WebGL context lost in center view');
+                        const tAtlas = performance.now();
+                        if (directAtlas || singleCapture) {
+                            finalCanvas.getContext('2d').drawImage(canvas,0,eh);
+                        } else {
+                            const atlas = document.createElement('canvas');
+                            atlas.width = 2*ew; atlas.height = eh+ch;
+                            const ctx = atlas.getContext('2d');
+                            ctx.fillStyle = currentBackgroundColor;
+                            ctx.fillRect(0,0,atlas.width,atlas.height);
+                            ctx.drawImage(finalCanvas,0,0);
+                            ctx.drawImage(canvas,0,eh);
+                            finalCanvas = atlas;
+                        }
+                        centerDraw = (tAtlas-tc)/1000;
+                        atlasSeconds = (performance.now()-tAtlas)/1000;
+                    } finally {
+                        batchStereo = oldStereo;
+                        camera.data.fx = oldFx; camera.data.fy = oldFy;
+                        renderer.setSize(ew,eh);
+                        syncStereoCameras();
+                        updateFocalUniform(renderer,cameraLeft);
+                    }
+                }
                 const tPixels = performance.now();
-                const timings = {...loadDetail, load:(tReady-tLoad)/1000, ready:(tCompose-tReady)/1000,
-                                 compose:(tPixels-tCompose)/1000, draw:(tDraw-tCompose)/1000, composite:(tPixels-tDraw)/1000, pixels:0};
+                const counts={};for(const key of Object.keys(renderer._sharpStats))counts[key]=renderer._sharpStats[key]+rendererRight._sharpStats[key];
+                counts.right_texture_uploads=rendererRight._sharpStats.texture_uploads;
+                const timings = {...loadDetail,...counts, load:(tReady-tLoad)/1000, ready:(tCompose-tReady)/1000,
+                                 compose:(tPixels-tCompose)/1000, draw:(tDraw-tCompose)/1000, composite:(tPixels-tDraw)/1000, center_draw:centerDraw, atlas:atlasSeconds, direct_atlas:directAtlas ? 1 : 0, persistent_sort:persistent?1:0, prepare_only:prepare?1:0, single_context:singleCapture?1:0, pixels:0};
                 if (isSharedWorker) {
                     // The same composited canvas as the legacy PNG path; keep it
                     // available for fallback without reconstructing or rerendering.
@@ -1826,6 +1920,8 @@
             } catch (err) { reply({error:String(err.message || err)}); }
             finally {
                 batchBusy = false;
+                singleCapture=false;
+                if(renderer && rendererRight){renderer._sharpPrepareOnly=rendererRight._sharpPrepareOnly=false;renderer._sharpSkipSort=rendererRight._sharpSkipSort=false;renderer._sharpPersistentSort=rendererRight._sharpPersistentSort=false;renderer._sharpStats=rendererRight._sharpStats=null;}
                 if (!isSharedWorker) {
                     viewerContainer.style.pointerEvents = '';
                     document.getElementById('controlsBar').style.pointerEvents = '';
@@ -1854,7 +1950,7 @@
             async function poll() {
                 if (stopped) return;
                 try {
-                    const endpoint = '/sharp_vr_video_batch/next?worker=1&wait=1&wid=' + encodeURIComponent(workerId) + (SPLAT.PLYLoader.SupportsSharpPacked ? '&packed=1' : '') + (window.parent === window ? '&dedicated=1' : '') + (secondary ? '&secondary=1' : '');
+                    const endpoint = '/sharp_vr_video_batch/next?worker=1&wait=1&wid=' + encodeURIComponent(workerId) + (SPLAT.PLYLoader.SupportsSharpPacked ? '&packed=1&multiview=1' + (typeof renderer?.renderProgram?.sharpDrawView==='function'?'&renderexp=1':'') : '') + (window.parent === window ? '&dedicated=1' : '') + (secondary ? '&secondary=1' : '');
                     const response = await fetch(endpoint, {cache:'no-store'});
                     if (!response.ok) throw new Error('Polling HTTP ' + response.status);
                     const {job} = await response.json();
