@@ -18,6 +18,21 @@ for center in (False,True):
             if mode!='legacy':job['render_experiment']=mode
             if center:job['center_size']=[80,48]
             jobs.append(job)
+# Ordinary binary PLY from the same schema as SHARP's fallback exporter.
+# Derive equivalent attributes from packed synthetic geometry for exact comparison.
+for i in range(2):
+    packed=np.frombuffer(payloads[str(i)][8:],np.uint8).reshape(-1,32)
+    f=packed.view('<f4').reshape(-1,8);a=np.zeros((len(f),14),dtype='<f4')
+    a[:,:3]=f[:,:3];a[:,3:6]=(packed[:,24:27]/255.-.5)/.28209479177387814
+    alpha=packed[:,27]/255.;a[:,6]=np.log(alpha/(1-alpha));a[:,7:10]=np.log(f[:,3:6]);a[:,10]=1
+    names=['x','y','z','f_dc_0','f_dc_1','f_dc_2','opacity','scale_0','scale_1','scale_2','rot_0','rot_1','rot_2','rot_3']
+    header=f'ply\nformat binary_little_endian 1.0\nelement vertex {len(a)}\n'+''.join('property float '+n+'\n' for n in names)+'end_header\n'
+    payloads['ply'+str(i)]=header.encode('ascii')+a.tobytes()
+for center in (False,True):
+    for i in range(2):
+        original=next(j for j in jobs if j['url']=='/payload/'+str(i) and bool(j.get('center_size'))==center and 'render_experiment' not in j)
+        for repeat in range(2):
+            jobs.append(dict(original,id=f'ply-{int(center)}-{i}-{repeat}',url='/payload/ply'+str(i),packed=False))
 all_jobs=list(jobs)
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*a,**kw):super().__init__(*a,directory=str(ROOT),**kw)
@@ -58,6 +73,11 @@ def run():
             diff=np.abs(a.astype(np.int16)-refs[key].astype(np.int16));print(j['id'],'MAE',diff.mean(),'max',diff.max(),'counts',{k:v for k,v in r['timings'].items() if k in ('sort_requests','texture_uploads','draw_calls','sort_worker_creations','right_texture_uploads')},flush=True)
             assert not np.any(diff),(j['id'],diff.mean(),diff.max())
             if mode=='single':assert r['timings']['right_texture_uploads']==0
-        print('Real WebGL synthetic packed-frame parity passed')
+            if not j['packed']:
+                assert r['timings']['shared']==1 and r['timings']['packed']==0 and r['timings']['single_context']==0
+                if j.get('center_size'):
+                    assert np.array_equal(a[:640*192],refs[(False,j['url'])]),'PLY atlas stereo region differs from raw PLY'
+                    assert np.any(a[640*192:,:3]),'PLY center image is empty'
+        print('Real WebGL synthetic packed-frame parity and PLY fallback atlas passed')
     finally:server.shutdown()
 if __name__=='__main__':run()

@@ -1,3 +1,11 @@
+# v0.4.1 — Parallel off-axis compatibility hotfix
+
+- Fix a v0.4.0 regression affecting neutral Parallel off-axis presets (including Mixed Shots and Comfortable) when optional GPU-packed export falls back to binary PLY. Check the actual geometry payload per frame, not only browser capability, before enabling single-context rendering.
+- Keep Temporal Detail Stabilization available for ordinary SHARP PLY through the existing dual-context multi-view capture path, including calibration and Meta Batch. CuPy remains optional. The optimized packed path, stereo parameters, stabilization algorithm, workflow defaults, and model/engine setup are unchanged.
+- Restart ComfyUI and reload the main browser page after updating. Actual browser/GPU compatibility on the affected user's setup remains to be verified.
+
+---
+
 # v0.4.0 — Temporal Detail Stabilization & faster rendering
 
 ## Highlights

@@ -1,5 +1,5 @@
 """CPU integration regression for the actual production node; renderer/inference mocked."""
-import sys,types,pathlib,contextlib,unittest,os
+import sys,types,pathlib,contextlib,unittest,os,importlib.util
 import numpy as np,cv2,torch
 root=pathlib.Path(__file__).resolve().parents[1]
 def mod(n,**kwargs):
@@ -12,14 +12,23 @@ comfy=mod('comfy');comfy.model_management=mod('comfy.model_management',throw_exc
 mod('gaussian_stereo.sharp_model',SharpVRVideoLoadModel=object)
 mod('gaussian_stereo.display_awake',display_awake=contextlib.nullcontext)
 backend=mod('gaussian_stereo.sharp_rtx_test',resolve_batch_backend=lambda *a:{},finish_batch_backend=lambda *a:None)
+# Use the actual bridge's validation rather than a permissive fake for node jobs.
+mod('server',PromptServer=object)
+spec=importlib.util.spec_from_file_location('gaussian_stereo._real_batch_bridge',root/'gaussian_stereo'/'batch_bridge.py')
+real_bridge=importlib.util.module_from_spec(spec);spec.loader.exec_module(real_bridge)
 def frames(model,image,focal_length_mm,packed_video=False):
     h,w=image.shape[1:3]
     for i in range(len(image)):
-        yield (image[i].numpy()*255).astype(np.uint8),np.eye(4),np.array([[w,0,w/2],[0,w,h/2],[0,0,1]]),dict(reconstruct=0.,export=0.)
+        yield (b'SVRPACK1' if packed_video else b'ply\n')+(image[i].numpy()*255).astype(np.uint8).tobytes(),np.eye(4),np.array([[w,0,w/2],[0,w,h/2],[0,0,1]]),dict(reconstruct=0.,export=0.)
 mod('gaussian_stereo.sharp_inference',video_inference_frames=frames,clear_video_batch_cache=lambda:None)
 jobs=[];live=set();counter=0
 def submit(payload,ext,intr,**kw):
     global counter
+    if isinstance(payload,bytes):
+        actual=real_bridge.submit_capture(payload,ext,intr,**kw)
+        real_bridge.cancel_capture(actual)
+        w,h=round(intr[0][2]*2),round(intr[1][2]*2)
+        payload=np.frombuffer(payload[8 if payload.startswith(b'SVRPACK1') else 4:],np.uint8).reshape(h,w,3)
     h,w=payload.shape[:2];d=3+int(payload[0,0,0])%3
     raw=np.concatenate([np.roll(payload,d,1),np.roll(payload,-d,1)],axis=1)
     if 'center_size' in kw:
@@ -54,6 +63,67 @@ class Test(unittest.TestCase):
         a,_,_=self.run_node();self.assertTrue(all(x.get('render_experiment')=='single' and 'center_size' not in x for x in jobs));self.assertEqual(len(jobs),5)
         jobs.clear();bridge.benchmark_worker_pool=lambda *a:();b,_,_=self.run_node();self.assertTrue(all('render_experiment' not in x for x in jobs));torch.testing.assert_close(a,b,rtol=0,atol=0)
         self.assertEqual(SharpVRVideoBatch.INPUT_TYPES()['optional']['stabilization_strength'], ('BOOLEAN', {'default':True,'display_name':'Temporal Detail Stabilization','label_on':'On','label_off':'Off','tooltip':'Reduces fine-detail stereoscopic jitter. Automatically calibrates once per video. Turn Off for faster conversion or non-neutral camera settings.'}));self.assertEqual(len(NODE_CLASS_MAPPINGS),3)
+    def test_ply_fallback_both_presets_and_stabilization(self):
+        # Browser reports packed capability but optional exporter returns PLY.
+        def fallback(model,image,focal_length_mm,packed_video=False):
+            yield from frames(model,image,focal_length_mm,packed_video=False)
+        from gaussian_stereo import sharp_inference
+        for preset,baseline,convergence in [('VR Life-size / Mixed Shots',60,2.5),('VR 3D Cinema / Comfortable',35,3)]:
+            for enabled in (False,True):
+                with self.subTest(preset=preset,enabled=enabled):
+                    jobs.clear()
+                    settings=dict(stereo_preset=preset,custom_baseline_mm=baseline,custom_convergence_m=convergence,stabilization_strength=enabled)
+                    packed,_,_=self.run_node(**settings)
+                    jobs.clear()
+                    with patch.object(sharp_inference,'video_inference_frames',fallback):
+                        ply,_,_=self.run_node(**settings)
+                    self.assertEqual(len(jobs),5)
+                    self.assertTrue(all('render_experiment' not in j and ('center_size' in j)==enabled for j in jobs))
+                    torch.testing.assert_close(ply,packed,rtol=0,atol=0)
+                    self.assertFalse(live);self.assertFalse(real_bridge._pending)
+    def test_ply_fallback_midstream_and_explicit_packed_disable(self):
+        from gaussian_stereo import sharp_inference
+        def mixed(model,image,focal_length_mm,packed_video=False):
+            for i,(payload,ext,intr,times) in enumerate(frames(model,image,focal_length_mm,packed_video=packed_video)):
+                if i>=2 and payload.startswith(b'SVRPACK1'):payload=b'ply\n'+payload[8:]
+                yield payload,ext,intr,times
+        for enabled in (False,True):
+            jobs.clear()
+            with patch.object(sharp_inference,'video_inference_frames',mixed):
+                a,_,_=self.run_node(stabilization_strength=enabled)
+            self.assertEqual([j.get('render_experiment') for j in jobs],['single','single',None,None,None])
+            jobs.clear()
+            with patch.dict(os.environ,{'SHARP_VR_PACKED':'0'}),patch.object(bridge,'packed_browser_available',lambda:False):
+                b,_,_=self.run_node(stabilization_strength=enabled)
+            self.assertTrue(all('render_experiment' not in j for j in jobs))
+            torch.testing.assert_close(a,b,rtol=0,atol=0)
+            self.assertFalse(live);self.assertFalse(real_bridge._pending)
+    def test_ply_calibration_and_meta_batch(self):
+        from gaussian_stereo import sharp_inference
+        def fallback(model,image,focal_length_mm,packed_video=False):
+            yield from frames(model,image,focal_length_mm,packed_video=False)
+        clip=torch.nn.functional.interpolate(self.image.permute(0,3,1,2),size=(640,360),mode='bilinear',align_corners=False).permute(0,2,3,1).contiguous()
+        m=Manager()
+        with patch.object(sharp_inference,'video_inference_frames',fallback),patch.object(tuning,'tune',wraps=tuning.tune) as tuner:
+            a,_,_=self.run_node(clip[:3],stabilization_strength=True,meta_batch=m,prompt=prompt(0),video_info=info(3))
+            first_jobs=len(jobs);self.assertGreaterEqual(first_jobs,6)
+            m.outputs={'out':object()};m.has_closed_inputs=True
+            b,_,_=self.run_node(clip[3:],stabilization_strength=True,meta_batch=m,prompt=prompt(1),video_info=info(2))
+            self.assertEqual(tuner.call_count,1)
+        self.assertEqual(len(jobs),first_jobs+2)
+        self.assertTrue(all('center_size' in j and 'render_experiment' not in j for j in jobs))
+        self.assertEqual(torch.cat([a,b]).shape,(5,640,720,3));self.assertFalse(live);self.assertFalse(m._sharp_vr_stabilization)
+    def test_bridge_keeps_invalid_modes_strict(self):
+        stereo=dict(mode='fixed',projection='Parallel off-axis',depth_scale=1,splat_scale=1)
+        intr=[[160,0,80],[0,160,48],[0,0,1]]
+        with self.assertRaisesRegex(ValueError,'Invalid browser experiment'):
+            real_bridge.submit_capture(b'ply\n',None,intr,'n',stereo=stereo,render_experiment='single')
+        with self.assertRaisesRegex(ValueError,'Multi-view capture'):
+            real_bridge.submit_capture(b'ply\n',None,intr,'n',stereo=dict(stereo,dolly_m=.01),center_size=(80,48),expected_size=(320,144))
+        with patch.dict(os.environ,{'SHARP_VR_BROWSER_LEGACY':'1'}):
+            with self.assertRaisesRegex(ValueError,'Multi-view capture'):
+                real_bridge.submit_capture(b'ply\n',None,intr,'n',stereo=stereo,center_size=(80,48),expected_size=(320,144))
+        self.assertFalse(real_bridge._pending)
     def test_reference_and_chunks(self):
         a,_,_=self.run_node(stabilization_strength=100);self.assertEqual(len(jobs),5);self.assertTrue(all('center_size' in x for x in jobs));self.assertFalse(live)
         # Compare to original v0.3.31 algorithm directly, not just wrapper against itself.

@@ -290,8 +290,10 @@ def submit_capture(ply_bytes, extrinsics, intrinsics, node_id, timeout=180, ster
             raise ValueError('Invalid browser experiment: neutral packed parallel off-axis capture required')
         job['render_experiment']=render_experiment
     if center_size is not None:
-        if not packed or not stereo or stereo.get('mode') != 'fixed' or stereo.get('projection') != 'Parallel off-axis' or stereo.get('depth_scale') != 1 or stereo.get('splat_scale') != 1:
-            raise ValueError('Multi-view experiment requires packed, neutral parallel off-axis rendering')
+        # The shared browser decoder supports SHARP binary PLY as well as
+        # GPU-packed geometry. Only the experimental renderer requires packed.
+        if not job['browser_fast'] or not stereo or stereo.get('mode') != 'fixed' or stereo.get('projection') != 'Parallel off-axis' or stereo.get('depth_scale') != 1 or stereo.get('splat_scale') != 1 or any(stereo.get(k, 0) != 0 for k in ('dolly_m', 'orbit_yaw_deg', 'orbit_pitch_deg')):
+            raise ValueError('Multi-view capture requires neutral parallel off-axis rendering with a current fast browser')
         cw,ch = map(int, center_size)
         ew,eh = round(intrinsics[0][2]*2),round(intrinsics[1][2]*2)
         if not (0<cw<=ew and 0<ch<=eh and tuple(expected_size or ())==(2*ew,eh+ch)):

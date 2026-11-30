@@ -534,13 +534,14 @@ class SharpVRVideoBatch(GaussianStereoPreview):
             progress.update(1)
             console_progress.update(1)
 
-        def collect(ticket, i):
+        def collect(capture, i):
+            ticket, expected_single = capture
             nonlocal out, raw_frames, browser_samples, load_samples, warm_started, warm_count, active_peak, concurrent_claims
             nonlocal load_fetch, load_parse, load_total, fast_count, direct_count, shared_count, packed_count, wait_total
             browser_timings = {}
             waiting = time.perf_counter()
             captured = finish_capture(ticket, browser_timings)
-            if optimized and browser_timings.get("single_context") != 1:
+            if expected_single and browser_timings.get("single_context") != 1:
                 raise RuntimeError("Renderer did not execute single-context capture; reload ComfyUI or set SHARP_VR_SINGLE_CONTEXT=0")
             decoded_started = time.perf_counter()
             wait_total += decoded_started - waiting
@@ -613,9 +614,23 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 packed_video = (stereo.get('depth_scale') == 1 and stereo.get('splat_scale') == 1 and packed_browser_available())
                 # Capability-gated promotion; old or unsupported renderers keep stock path.
                 optimized = bool(neutral and packed_video and os.environ.get('SHARP_VR_SINGLE_CONTEXT','1') != '0' and benchmark_worker_pool(capacity,True,True,True))
-                if stabilize:
-                    if not packed_video or not multiview_browser_available():
-                        raise RuntimeError('Stereo stabilization requires a current packed multi-view renderer. Restart ComfyUI and reload its main page, or disable stabilization.')
+                if stabilize and not multiview_browser_available():
+                    raise RuntimeError('Stereo stabilization requires a current multi-view renderer. Restart ComfyUI and reload its main page, or disable stabilization.')
+                # Browser capability is not a guarantee that optional GPU export
+                # actually produced packed bytes. Inspect every payload, including
+                # calibration and any later export fallback, before promotion.
+                fallback_logged = False
+                def submit_frame(ply, ext_data, intr_data, **opts):
+                    nonlocal fallback_logged
+                    single = bool(optimized and ply.startswith(b'SVRPACK1'))
+                    if single:
+                        opts['render_experiment'] = 'single'
+                    elif optimized and not fallback_logged:
+                        logging.getLogger(__name__).info('[SHARP VR Video] Packed export unavailable for frame; using compatible PLY renderer (stabilization=%s)', 'On' if stabilize else 'Off')
+                        fallback_logged = True
+                    return submit_capture(ply, ext_data, intr_data, node_id=unique_id, **opts), single
+                def cancel_frame(capture):
+                    cancel_capture(capture[0])
                 from .sharp_rtx_test import resolve_batch_backend
                 batch_model = resolve_batch_backend(model, meta_batch, unique_id, offset, timeline_valid)
                 if stabilize:
@@ -627,25 +642,25 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                             ext_data=self._validate_matrix(ext,"extrinsics",4,4)
                             intr_data=scale_render_intrinsics(self._validate_matrix(intr,"intrinsics",3,3),width,height,output_width,output_height)
                             opts=dict(center_size=size,expected_size=(sbs_width,output_height+size[1]),parallel_workers=capacity)
-                            if optimized:opts['render_experiment']='single'
-                            return submit_capture(ply,ext_data,intr_data,node_id=unique_id,timeout=min(float(frame_timeout_seconds),timeout),stereo=stereo,**opts)
-                        def probe_finish(ticket,stats):
+                            return submit_frame(ply,ext_data,intr_data,timeout=min(float(frame_timeout_seconds),timeout),stereo=stereo,**opts)
+                        def probe_finish(capture,stats):
+                            ticket, expected_single = capture
                             try:result=finish_capture(ticket,stats)
                             except RuntimeError as exc:
                                 if "timed out" in str(exc).lower():raise TimeoutError(str(exc)) from exc
                                 raise
-                            if optimized and stats.get('single_context')!=1:raise RuntimeError('Renderer did not execute single-context calibration')
+                            if expected_single and stats.get('single_context')!=1:raise RuntimeError('Renderer did not execute single-context calibration')
                             return result
                         plan=tuning.tune(image,output_width,output_height,capacity,RAW_LIMIT_BYTES,
                             lambda sample:video_inference_frames(batch_model,sample,focal_length_mm,packed_video=packed_video),
-                            probe_submit,probe_finish,cancel_capture,comfy.model_management.throw_exception_if_processing_interrupted)
+                            probe_submit,probe_finish,cancel_frame,comfy.model_management.throw_exception_if_processing_interrupted)
                         return stab.candidate(output_width,output_height,strength,size=plan.size,mode=plan.mode)
                     engine=stab.take_state(meta_batch,unique_id,offset,signature,new_engine)
                     center_dims=engine.size
                     logging.getLogger(__name__).info('[SHARP VR Video] Stabilization reference: %dx%d (%d pixels; %s)', *center_dims,center_dims[0]*center_dims[1], 'locked from first chunk' if offset else 'locked for video')
                     logging.getLogger(__name__).info("[SHARP VR Video] Stabilization backend: %s (actual=%s)", engine.execution_mode,engine.accel.device)
                     processor=stab.OrderedProcessor(engine,write_stabilized,comfy.model_management.throw_exception_if_processing_interrupted,2 if overlap else 0)
-                logging.getLogger(__name__).info('[SHARP VR Video] Renderer=%s; stabilization=%s', 'single-context' if optimized else 'compatible','On' if stabilize else 'Off')
+                logging.getLogger(__name__).info('[SHARP VR Video] Renderer=%s; stabilization=%s', 'single-context when packed, compatible otherwise' if optimized else 'compatible','On' if stabilize else 'Off')
                 batch_started = time.perf_counter()  # Report conversion separately from calibration/startup.
                 frames = video_inference_frames(batch_model, image, focal_length_mm, packed_video=packed_video)
                 for i, (ply, ext, intr, timings) in enumerate(frames):
@@ -676,10 +691,9 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                             collect(old_ticket, old_index)
                         comfy.model_management.throw_exception_if_processing_interrupted()
                         capture_opts = dict(expected_size=(sbs_width,output_height),parallel_workers=capacity)
-                        if optimized: capture_opts['render_experiment']='single'
                         if stabilize:
                             capture_opts.update(center_size=center_dims,expected_size=(sbs_width,output_height+center_dims[1]))
-                        ticket = submit_capture(ply, ext_data, intr_data, node_id=unique_id,
+                        ticket = submit_frame(ply, ext_data, intr_data,
                                                  timeout=int(frame_timeout_seconds), stereo=frame_stereo, **capture_opts)
                         pending.append((i, ticket))
                     finally:
@@ -695,7 +709,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
             finally:
                 while pending:
                     _, old_ticket = pending.popleft()
-                    cancel_capture(old_ticket)
+                    cancel_frame(old_ticket)
                 if 'frames' in locals():
                     frames.close()
                 if processor: processor.close()
