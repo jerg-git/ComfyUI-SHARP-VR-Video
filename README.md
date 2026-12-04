@@ -4,9 +4,14 @@ Convert 2D videos into full side-by-side (SBS) stereoscopic 3D videos for VR usi
 
 Independent, experimental fork of [ComfyUI-SHARP-Gaussian-Stereo](https://github.com/Well-Made/ComfyUI-SHARP-Gaussian-Stereo). Not affiliated with Apple.
 
-## Latest release: v0.4.1
+## What's new in v0.4.2
 
-Fixes the Parallel off-axis rendering error affecting some users of Mixed Shots and Comfortable presets. Stabilization now supports the standard PLY fallback when GPU-packed geometry is unavailable. CuPy remains optional but is **strongly recommended for performance** on compatible NVIDIA systems. No new mandatory dependencies or workflow changes. Restart ComfyUI and hard-refresh the browser after updating.
+- More robust, automatically qualified factor-based covariance solver: native CuPy, Torch Jacobi or direct SVD.
+- Extended batch camera far plane to reduce clipping of distant splats without compressing geometry.
+- Improved size-only PLY handling and two-worker scheduling.
+- No new mandatory dependencies, workflow changes or TensorRT engine rebuilds. Restart ComfyUI and hard-refresh after updating.
+
+On one RTX 5080 test clip, warm throughput improved by about 10% versus the legacy control, with no noticeable VR quality regression. Gains depend on footage and hardware; the original reported RTX 4080 failure cases remain unverified with this release.
 
 ## Installation
 
@@ -56,7 +61,7 @@ Presets fill editable settings; manual adjustments are saved. Match focal length
 
 ## Recommended acceleration: CuPy (NVIDIA)
 
-CuPy speeds up covariance processing and enables compact GPU-packed transfer and faster single-context rendering when eligible. Without it, standard PyTorch/PLY fallback remains available, including stabilization in v0.4.1. Existing working CuPy installs can be reused.
+CuPy speeds up covariance processing and enables compact GPU-packed transfer and faster single-context rendering when eligible. Without it, standard PyTorch/PLY fallback remains available, including compatible multi-view stabilization. Existing working CuPy installs can be reused.
 
 Close ComfyUI. From the Windows Portable root, check the CUDA version:
 
@@ -78,7 +83,7 @@ python_embeded\python.exe -m pip install "cupy-cuda13x[ctk]"
 
 Use the actual ComfyUI Python environment for other installations. Use `--dry-run` first if concerned about dependency changes; don't install both variants or the source `cupy` package. The `[ctk]` extra supplies CUDA components; a compatible NVIDIA driver is still required. Skip if CUDA is unsupported or installation would disrupt core dependencies. See [CuPy installation guide](https://docs.cupy.dev/en/stable/install.html).
 
-Restart and run a short clip. Look for `CUDA covariance kernel: Jacobi selected` and `Packed GPU export validated` in the console. First eligible use may compile and validate kernels; recoverable failures use the reference path. Packed export requires neutral depth/splat scales and an updated worker.
+Restart and run a short clip. Look for `Factor qualification: native` (or `torch` / `reference`) and `Packed GPU export validated` in the console. First eligible use may compile and benchmark solvers; automatic selection uses an accuracy check and synchronized timing. Recoverable failures use a reference path. Packed export requires neutral depth/splat scales and an updated worker.
 
 ## Optional: TensorRT for RTX (Windows NVIDIA RTX)
 
@@ -89,12 +94,13 @@ Restart, select FP16 and `Auto` in the Model Loader. Auto uses a compatible loca
 ## Troubleshooting & limitations
 
 - Keep a browser renderer open and visible. If rendering stalls, use **Open dedicated SHARP renderer** or **Launch optimized renderer (Windows)** before queueing. Do not close/reload the active renderer mid-job. Windows automatically requests display-awake protection during rendering, but suspension is still possible.
-- If stabilization is unavailable, check the neutral camera settings above. Update/restart and hard-refresh. For debugging, `SHARP_VR_PACKED=0` and `SHARP_VR_COV_KERNEL=0` independently disable optional acceleration when set before ComfyUI launches; remove them to restore defaults.
+- If stabilization is unavailable, check the neutral camera settings above. Update/restart and hard-refresh. For debugging, set `SHARP_VR_PACKED=0` to disable packed export, `SHARP_VR_FACTOR_NATIVE=0` to skip the native factor kernel, or `SHARP_VR_FACTOR_SOLVER=legacy` to restore the previous covariance path. On that legacy path, `SHARP_VR_COV_KERNEL=0` disables its optional kernel. Set before launching ComfyUI; remove overrides to restore defaults.
 - If silent clips produce VHS audio-cache warnings, leave loader AUDIO disconnected; check the final output. Long batches can consume significant RAM; reduce Meta Batch size if needed.
-- Monocular reconstruction may flicker or expose missing geometry; this is stereo video, not 6DoF volumetric video. VR depth is approximate; test for comfort. Broad GPU/browser compatibility and live v0.4.1 fallback output are not yet verified.
+- Monocular reconstruction may flicker or expose missing geometry; this is stereo video, not 6DoF volumetric video. VR depth is approximate; test for comfort. Broad GPU/browser compatibility, long-video regressions and the originally reported RTX 4080 cases remain unverified.
 
 ## Earlier releases — at a glance
 
+- **v0.4.1:** compatibility hotfix for ordinary PLY fallback.
 - **v0.4.0:** temporal detail stabilization, automatic calibration, faster compatible stereo rendering.
 - **v0.3.0:** high-resolution per-eye rendering, two embedded workers, optional TensorRT.
 - **v0.2.x:** faster inference and geometry transfer, renderer fixes and display-awake protection.
@@ -107,3 +113,5 @@ See [release notes](RELEASE_NOTES.md) for the short changelog.
 The [Apple SHARP checkpoint](https://huggingface.co/apple/Sharp) is research-only under the [Apple Machine Learning Research Model License Agreement](LICENSES/APPLE-MODEL-LICENSE.txt), which excludes commercial exploitation, product development and commercial products/services. No weights are bundled. The adapted ComfyUI integration is GPL-3.0; third-party terms remain applicable.
 
 Thanks to [Well-Made](https://github.com/Well-Made/ComfyUI-SHARP-Gaussian-Stereo) for the original fork and encouragement, [Apple SHARP](https://github.com/apple/ml-sharp), [ComfyUI-Sharp](https://github.com/PozzettiAndrea/ComfyUI-Sharp), [comfy-3d-viewers](https://github.com/PozzettiAndrea/comfy-3d-viewers) and [gsplat.js](https://github.com/dylanebert/gsplat.js). See [upstream sources](UPSTREAM_SOURCES.md) and [third-party notices](LICENSES/THIRD_PARTY_NOTICES.md).
+
+Thanks also to the RTX 4080 community contributor who investigated covariance conditioning, distant-splat clipping and PLY/worker issues. The native implementation here was developed independently; do not run a separate SHARP runtime patch alongside it.

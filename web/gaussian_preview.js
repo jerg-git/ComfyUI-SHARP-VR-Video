@@ -15,7 +15,7 @@ const EXTENSION_FOLDER = (() => {
 
 console.log("[Gaussian Stereo] Loading extension...");
 
-const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-040`;
+const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-042`;
 function startSharedRenderer(secondary = false) {
     // This belongs to the document, not to a graph or a DOM widget.
     const id = secondary ? 'sharp-vr-video-shared-renderer-2' : 'sharp-vr-video-shared-renderer';

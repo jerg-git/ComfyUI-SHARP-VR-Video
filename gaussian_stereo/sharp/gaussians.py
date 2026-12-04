@@ -8,6 +8,7 @@ Copyright (C) 2025 Apple Inc. All Rights Reserved.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -18,6 +19,7 @@ from . import color_space as cs_utils
 from . import linalg
 
 LOGGER = logging.getLogger(__name__)
+_THICKNESS_CACHE = {}
 
 
 BackgroundColor = Literal["black", "white", "random_color", "random_pixel"]
@@ -117,14 +119,46 @@ def apply_transform(gaussians: Gaussians3D, transform: torch.Tensor, *,
     transform_offset = transform[..., :3, 3]
 
     mean_vectors = gaussians.mean_vectors @ transform_linear.T + transform_offset
-    covariance_matrices = compose_covariance_matrices(
-        gaussians.quaternions, gaussians.singular_values
-    )
-    covariance_matrices = (
-        transform_linear @ covariance_matrices @ transform_linear.transpose(-1, -2)
-    )
-    quaternions, singular_values = decompose_covariance_matrices(
-        covariance_matrices, dense_postprocess=dense_postprocess, profile=profile)
+    if dense_postprocess and mean_vectors.device.type == "cuda" and os.getenv("SHARP_VR_FACTOR_SOLVER", "auto") != "legacy":
+        from .factor_solver import solve
+        # Disable autocast/TF32-sensitive matmul for this tiny exact transform.
+        with torch.autocast(device_type="cuda", enabled=False):
+            r = linalg.rotation_matrices_from_quaternions_exact(gaussians.quaternions.float())
+            t = transform_linear.float()
+            factor = (t[..., :, 0, None]*r[..., None, 0, :] + t[..., :, 1, None]*r[..., None, 1, :] + t[..., :, 2, None]*r[..., None, 2, :]) * gaussians.singular_values.float()[..., None, :]
+            if profile is not None: profile.mark("unproject_prepare")
+            rotations, singular_values = solve(factor)
+            if os.getenv("SHARP_VR_THIN_SPLAT_FLOOR", "0") == "1":
+                from .factor_solver import estimate_thickness, apply_thickness
+                key = (str(factor.device), str(gaussians.quaternions.dtype), tuple(factor.shape))
+                if key not in _THICKNESS_CACHE:
+                    try:
+                        stride = max(1, factor.numel() // 9 // 65536)
+                        qs = gaussians.quaternions.reshape(-1,4)[::stride].float()
+                        ss = gaussians.singular_values.reshape(-1,3)[::stride].float()
+                        sc = singular_values.reshape(-1,3)[::stride]
+                        old_cov = t @ compose_covariance_matrices(qs, ss) @ t.transpose(-1,-2)
+                        k, count = estimate_thickness(sc, old_cov)
+                        _THICKNESS_CACHE[key] = k
+                        LOGGER.info("[SHARP VR Video] Experimental thin-splat floor: %.3g, thin sample count=%d", k, count)
+                    except Exception as exc:
+                        LOGGER.warning("[SHARP VR Video] Thin-splat calibration failed: %s", exc)
+                        _THICKNESS_CACHE[key] = 0.
+                singular_values = apply_thickness(singular_values, _THICKNESS_CACHE[key])
+            if profile is not None: profile.mark("unproject_svd")
+            a, b, c = rotations.unbind(-1)
+            c = torch.where(((torch.cross(a,b,dim=-1)*c).sum(-1)<0)[...,None],-c,c)
+            quaternions = linalg.quaternions_from_rotation_matrices_dense(torch.stack((a,b,c),-1)).to(gaussians.quaternions.dtype)
+            singular_values = singular_values.to(gaussians.singular_values.dtype)
+    else:
+        covariance_matrices = compose_covariance_matrices(
+            gaussians.quaternions, gaussians.singular_values
+        )
+        covariance_matrices = (
+            transform_linear @ covariance_matrices @ transform_linear.transpose(-1, -2)
+        )
+        quaternions, singular_values = decompose_covariance_matrices(
+            covariance_matrices, dense_postprocess=dense_postprocess, profile=profile)
 
     return Gaussians3D(
         mean_vectors=mean_vectors,

@@ -174,3 +174,11 @@ def project(u: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
     unit_u = F.normalize(u, dim=-1)
     inner_prod = (unit_u * basis).sum(dim=-1, keepdim=True)
     return inner_prod * u
+
+
+def rotation_matrices_from_quaternions_exact(q):
+    """Elementwise w-first rotation, independent of TF32 matmul policy."""
+    w,x,y,z = (q / torch.linalg.vector_norm(q,dim=-1,keepdim=True)).unbind(-1)
+    return torch.stack((1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y),
+                        2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x),
+                        2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)),dim=-1).reshape(q.shape[:-1]+(3,3))

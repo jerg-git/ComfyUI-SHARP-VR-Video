@@ -1,5 +1,17 @@
 # Release notes
 
+## v0.4.2 — More robust covariance acceleration and renderer fixes
+
+- New factor-based Jacobi SVD avoids forming the ill-conditioned squared covariance. Automatically qualifies native CuPy and Torch candidates against direct factor SVD; unresolved splats use a reference fallback. No fixed aspect-ratio rejection cutoff in the new path.
+- Batch camera far plane extended from 200 to 2,000 to address distant-splat clipping (e.g. black sky holes), without moving splats or changing their parallax.
+- Size-only binary PLY scaling now occurs before browser transfer. Non-neutral scaling still requires Temporal Detail Stabilization Off.
+- Two-worker scheduling allows an embedded renderer to supplement a busy dedicated renderer.
+- No new mandatory dependencies, workflow changes or TensorRT engine rebuilds. Restart ComfyUI and hard-refresh after updating. Do not use separate SHARP runtime patches alongside this version.
+
+**Validation:** RTX 5080, TensorRT, CuPy, stabilization On, 4332 x 1440 SBS, 16 frames per main trial. Warm completion interval (excluding first five frames) improved from 0.492 to 0.447 s/frame (~10.1% higher throughput) versus the emulated legacy control. Native factor solver selected with zero rejected splats during qualification and normalized covariance error 8.55e-7 on the sampled FP64 reference comparison. Both workers active; size-only PLY test completed. No noticeable visual regression reported in VR across all six trials. This is one short clip, not a general speed guarantee; original RTX 4080 fallback, sky and worker issues still await independent confirmation. Experimental thickness compensation remains off by default.
+
+Thanks to the RTX 4080 community contributor for the detailed diagnosis and proposed approach.
+
 ## v0.4.1 — Parallel off-axis compatibility hotfix
 
 - Fix `Invalid browser experiment: neutral packed parallel off-axis capture required` when GPU-packed export is unavailable, including Mixed Shots and Comfortable presets.

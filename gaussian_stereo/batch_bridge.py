@@ -38,6 +38,15 @@ def _queue_snapshot_locked():
     return total, queued, active
 
 
+def _supplement_dedicated(item):
+    # Called under _lock: a lone busy dedicated worker must not starve a
+    # second eligible embedded renderer while another frame is queued.
+    if os.environ.get('SHARP_VR_WORKER_LEGACY')=='1' or item['job'].get('parallel_workers',1)<2: return False
+    active={p.get('claimed_by') for p in _pending.values() if p['claimed'] and not p['event'].is_set()}
+    dedicated=[wid for wid,info in _workers.items() if info.get('dedicated') and time.monotonic()-info['last_seen']<10]
+    return bool(dedicated and all(wid in active for wid in dedicated))
+
+
 def register_routes():
     global _registered
     if _registered:
@@ -85,7 +94,7 @@ async def _next(request):
             prefer_dedicated = (not dedicated and shared_worker and _dedicated_seen is not None
                                 and now - _dedicated_seen < 10)
             for item in _pending.values():
-                if prefer_dedicated and not item["job"].get("benchmark_workers"):
+                if prefer_dedicated and not item["job"].get("benchmark_workers") and not _supplement_dedicated(item):
                     continue
                 if (shared_worker or item["job"]["node_id"] == node_id) and not item["claimed"] and not item["event"].is_set() and (not item["job"].get("packed") or packed_capable) and (not item["job"].get("center_size") or multiview_capable) and (not item["job"].get("render_experiment") or renderexp_capable) and (not secondary or item["job"].get("parallel_workers", 1) > 1) and (not item["job"].get("benchmark_workers") or worker_id in item["job"]["benchmark_workers"]):
                     item["claimed"] = True
@@ -106,7 +115,7 @@ async def _next(request):
         waiter = (asyncio.get_running_loop(), event)
         with _lock:
             _waiters.add(waiter)
-            if any((not prefer_dedicated or item['job'].get('benchmark_workers')) and (not item['job'].get('benchmark_workers') or worker_id in item['job']['benchmark_workers']) and not item['claimed'] and not item['event'].is_set() and (shared_worker or item['job']['node_id']==node_id) and (not item['job'].get('packed') or packed_capable) and (not item['job'].get('center_size') or multiview_capable) and (not item['job'].get('render_experiment') or renderexp_capable) and (not secondary or item['job'].get('parallel_workers', 1) > 1) for item in _pending.values()):
+            if any((not prefer_dedicated or item['job'].get('benchmark_workers') or _supplement_dedicated(item)) and (not item['job'].get('benchmark_workers') or worker_id in item['job']['benchmark_workers']) and not item['claimed'] and not item['event'].is_set() and (shared_worker or item['job']['node_id']==node_id) and (not item['job'].get('packed') or packed_capable) and (not item['job'].get('center_size') or multiview_capable) and (not item['job'].get('render_experiment') or renderexp_capable) and (not secondary or item['job'].get('parallel_workers', 1) > 1) for item in _pending.values()):
                 event.set()
         try:
             await asyncio.wait_for(event.wait(), timeout=min(0.05, max(0.001, deadline-now)))
@@ -272,6 +281,25 @@ def benchmark_worker_pool(capacity, packed=True, multiview=True, renderexp=False
         return tuple(wid for wid,_ in eligible[:capacity])
 
 
+def scale_sharp_ply(payload, factor):
+    """Exact SHARP binary PLY layout only; scale log axes, not positions."""
+    import numpy as np
+    marker=b"end_header\n"
+    end=payload.find(marker)
+    if end < 0: raise ValueError("Missing SHARP PLY header")
+    end+=len(marker)
+    header=payload[:end].decode("ascii").splitlines()
+    props=[line for line in header if line.startswith("property ")]
+    expected=["x","y","z","f_dc_0","f_dc_1","f_dc_2","opacity","scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"]
+    if header[1]!="format binary_little_endian 1.0" or props!=["property float "+name for name in expected]:
+        raise ValueError("Unexpected SHARP PLY layout")
+    count=int(next(line.split()[-1] for line in header if line.startswith("element vertex ")))
+    if len(payload)-end != count*56: raise ValueError("Invalid SHARP PLY vertex length")
+    out=bytearray(payload); a=np.frombuffer(out,dtype="<f4",offset=end).reshape(count,14)
+    a[:,7:10]+=np.float32(math.log(factor))
+    return bytes(out)
+
+
 def submit_capture(ply_bytes, extrinsics, intrinsics, node_id, timeout=180, stereo=None,
                    expected_size=None, render_size=None, parallel_workers=1, center_size=None,
                    benchmark_workers=None, direct_atlas=False, render_experiment=None):
@@ -283,6 +311,13 @@ def submit_capture(ply_bytes, extrinsics, intrinsics, node_id, timeout=180, ster
     job = {"id": jid, "node_id": str(node_id), "url": url, "filename": f"{jid}.ply",
            "extrinsics": extrinsics, "intrinsics": intrinsics, "timeout": timeout,
            "stereo": stereo, "packed": packed, "parallel_workers": int(parallel_workers), "browser_fast": os.environ.get("SHARP_VR_BROWSER_LEGACY", "0") != "1"}
+    job['camera_far'] = 200 if os.environ.get('SHARP_VR_FAR_LEGACY') == '1' else 2000
+    if (not packed and stereo and stereo.get('depth_scale') == 1 and stereo.get('splat_scale',1) != 1
+            and os.environ.get('SHARP_VR_SIZE_LEGACY') != '1'):
+        # Do not mutate caller settings; stabilization/fast-path eligibility remains unchanged upstream.
+        ply_bytes=scale_sharp_ply(ply_bytes, stereo['splat_scale'])
+        job['stereo']=dict(stereo,splat_scale=1)
+        job['size_prescaled']=True
     if benchmark_workers:
         job['benchmark_workers'] = list(benchmark_workers)
     if render_experiment is not None:

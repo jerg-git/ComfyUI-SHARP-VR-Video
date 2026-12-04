@@ -382,9 +382,9 @@
                 controls.zoomSpeed = 0.5;
 
                 // Keep the clipping range consistent across the master and both eye cameras.
-                // Near is halved and far is doubled relative to gsplat.js defaults.
+                // Extended far plane preserves distant geometry (no depth compression).
                 const CAMERA_NEAR = 0.05;
-                const CAMERA_FAR = 200.0;
+                const CAMERA_FAR = 2000.0;
                 for (const eyeCamera of [camera, cameraLeft, cameraRight]) {
                     eyeCamera.data.fx = DEFAULT_FOCAL_LENGTH;
                     eyeCamera.data.fy = DEFAULT_FOCAL_LENGTH;
@@ -1772,6 +1772,7 @@
             try {
                 if (!renderer || !rendererRight) throw new Error('WebGL viewer is not initialized');
                 configureBatchStereo(job.stereo);
+                for (const c of [camera,cameraLeft,cameraRight]) c.data.far = job.camera_far === 200 ? 200 : 2000;
                 // Do not allow orbit or adjustment gestures during capture.
                 viewerContainer.style.pointerEvents = 'none';
                 document.getElementById('controlsBar').style.pointerEvents = 'none';
@@ -1808,7 +1809,7 @@
                 // Wake when packing/sorting actually finishes. The timer is
                 // only a watchdog for unexpected lost messages/context loss.
                 while (true) {
-                    if (performance.now() >= deadline) throw new Error('Timed out waiting for both Gaussian sorting workers');
+                    if (performance.now() >= deadline) throw new Error(`Timed out waiting for Gaussian sorting: pendingLeft=${pendingLeftAdjustment}, pendingRight=${pendingRightAdjustment}, leftReady=${!!ready(renderer)}, rightReady=${singleCapture || !!ready(rendererRight)}`);
                     if (renderer.gl.isContextLost() || (!singleCapture && rendererRight.gl.isContextLost())) throw new Error('WebGL context lost');
                     let wake, timer;
                     const event = new Promise(resolve => { wake = resolve; });
