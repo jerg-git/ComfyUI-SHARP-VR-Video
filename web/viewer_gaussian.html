@@ -1944,21 +1944,27 @@
             const setStatus = (text) => { status.textContent = 'SHARP renderer: ' + text; document.title = 'SHARP renderer - ' + text; };
             setStatus('Ready / waiting for frames');
             let stopped = false;
-            const secondary = new URLSearchParams(location.search).get('secondary') === '1';
+            const params = new URLSearchParams(location.search);
+            const secondary = params.get('secondary') === '1';
+            const optimized = params.get('optimized') === '1';
+            const ua = navigator.userAgent;
+            const browser = /Edg\//.test(ua) ? 'edge' : /Chrome\//.test(ua) ? 'chrome' : /Firefox\//.test(ua) ? 'firefox' : /Safari\//.test(ua) ? 'safari' : 'unknown';
+            let secondaryStarted = false;
             const workerId = globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
             window.addEventListener('pagehide', () => { stopped = true; });
             window.addEventListener('pageshow', (event) => { if (event.persisted && stopped) { stopped = false; poll(); } });
             async function poll() {
                 if (stopped) return;
                 try {
-                    const endpoint = '/sharp_vr_video_batch/next?worker=1&wait=1&wid=' + encodeURIComponent(workerId) + (SPLAT.PLYLoader.SupportsSharpPacked ? '&packed=1&multiview=1' + (typeof renderer?.renderProgram?.sharpDrawView==='function'?'&renderexp=1':'') : '') + (window.parent === window ? '&dedicated=1' : '') + (secondary ? '&secondary=1' : '');
+                    const endpoint = '/sharp_vr_video_batch/next?worker=1&wait=1&wid=' + encodeURIComponent(workerId) + (SPLAT.PLYLoader.SupportsSharpPacked ? '&packed=1&multiview=1' + (typeof renderer?.renderProgram?.sharpDrawView==='function'?'&renderexp=1':'') : '') + (window.parent === window ? '&dedicated=1' : '') + (secondary ? '&secondary=1' : '') + (secondaryStarted ? '&secondary_started=1' : '') + (optimized ? '&optimized=1' : '') + '&visibility=' + encodeURIComponent(document.visibilityState || 'unknown') + '&browser=' + browser;
                     const response = await fetch(endpoint, {cache:'no-store'});
                     if (!response.ok) throw new Error('Polling HTTP ' + response.status);
-                    const {job} = await response.json();
+                    const {job, want_secondary} = await response.json();
+                    if (!secondary && !secondaryStarted && window.parent !== window && (want_secondary || (want_secondary === undefined && job?.parallel_workers > 1))) {
+                        secondaryStarted = true;
+                        window.parent.postMessage({type:'SHARP_REQUEST_SECOND_WORKER'}, location.origin);
+                    }
                     if (job) {
-                        if (!secondary && window.parent !== window && job.parallel_workers > 1) {
-                            window.parent.postMessage({type:'SHARP_REQUEST_SECOND_WORKER'}, location.origin);
-                        }
                         setStatus('Rendering frame');
                         let output, done;
                         try {

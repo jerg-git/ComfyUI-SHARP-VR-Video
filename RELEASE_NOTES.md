@@ -1,5 +1,16 @@
 # Release notes
 
+## v0.4.3 — Renderer and performance diagnostics hotfix
+
+- New optional **Essentials report** on the Batch node: captures normal-run timings, covariance solver and fallback counts, actual backend, worker overlap, renderer visibility and launcher flag diagnostics without extra benchmark passes or footage.
+- TensorRT dedicated CUDA stream is locally qualified once per engine/device per process; retains the existing stream if sampled outputs differ or measured speed does not improve. Existing engines are reused.
+- Demand-driven second-worker initialization; concurrency warnings now require meaningful measured warm browser wait rather than merely one active worker.
+- Optimized Windows renderer launch flags are inspected where available. Keep renderer windows visible, uncovered and not minimized; flags do not guarantee identical covered-window speed.
+
+No new mandatory dependencies or engine rebuilds. Restart ComfyUI and hard-refresh browser/renderer pages. To report performance, enable Essentials report, queue normally and share the `output/SHARP_reports/*-essentials.jsonl` file.
+
+Thanks to the RTX 4080 contributor for the follow-up measurements. GPU performance, actual Windows flag verification and live browser behavior in this hotfix still need validation; no speed increase is claimed for v0.4.3.
+
 ## v0.4.2 — More robust covariance acceleration and renderer fixes
 
 - New factor-based Jacobi SVD avoids forming the ill-conditioned squared covariance. Automatically qualifies native CuPy and Torch candidates against direct factor SVD; unresolved splats use a reference fallback. No fixed aspect-ratio rejection cutoff in the new path.

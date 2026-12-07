@@ -11,6 +11,12 @@ LOG = logging.getLogger(__name__)
 _DECISIONS = {}
 CHUNK = 131072
 
+# Tests also load this module directly, outside the package.
+try:
+    from ..essentials_report import solver_frame
+except ImportError:
+    def solver_frame(*args): pass
+
 
 def reference(m):
     u, s, _ = torch.linalg.svd(m, full_matrices=False)
@@ -112,19 +118,20 @@ def timed(fn,m):
 
 def solve(m):
     mode=os.getenv('SHARP_VR_FACTOR_SOLVER','auto')
-    if mode=='reference' or not m.is_cuda: return reference(m)
+    if mode=='reference' or not m.is_cuda:
+        solver_frame('reference',0,m.numel()//9); return reference(m)
     if mode=='torch':
-        u,s,_=torch_candidate(m); return u,s
+        u,s,n=torch_candidate(m); solver_frame('torch',n,m.numel()//9); return u,s
     key=(str(m.device),m.dtype,tuple(m.shape),torch.__version__,os.getenv('SHARP_VR_FACTOR_NATIVE','1'))
     if mode=='jacobi':
-        u,s,_=candidate(m); return u,s
+        u,s,n=candidate(m); solver_frame('jacobi_auto',n,m.numel()//9); return u,s
     choices={'torch':torch_candidate,'native':native_candidate}
     if key not in _DECISIONS:
         flat=m.reshape(-1,3,3)
         stride=max(1,len(flat)//8192); sample=flat[::stride][:8192].contiguous()
         reference(sample)
         (best_u,best_s),best_time=timed(reference,m)
-        ref_time=best_time; best='reference'
+        ref_time=best_time; best='reference'; best_rejected=0
         for name in ('native','torch'):
             if name=='native' and (os.getenv('SHARP_VR_FACTOR_NATIVE','1')=='0' or str(m.device) in _NATIVE_UNAVAILABLE):
                 continue
@@ -141,21 +148,25 @@ def solve(m):
                 LOG.info('[SHARP VR Video] Factor %s: reference=%.4fs candidate=%.4fs fallback=%d/%d covariance=%.3g scale=%.3g orth=%.3g',name,ref_time,tc,n,len(flat),ec,es,eo)
                 if tc < .90*ref_time and tc < best_time:
                     best_u,best_s,best_time,best=u,s,tc,name
+                    best_rejected=n
                 del u,s
             except Exception as exc:
                 if name=='native': _NATIVE_UNAVAILABLE.add(str(m.device))
                 LOG.warning('[SHARP VR Video] Factor %s qualification unavailable: %s',name,exc)
         _DECISIONS[key]=best
         LOG.info('[SHARP VR Video] Factor qualification: %s; reference=%.4fs selected=%.4fs',best,ref_time,best_time)
+        solver_frame(best,best_rejected,m.numel()//9)
         return best_u,best_s
     selected=_DECISIONS[key]
     if selected in choices:
         try:
             u,s,n=choices[selected](m)
+            solver_frame(selected,n,m.numel()//9)
             if n: LOG.debug('[SHARP VR Video] Factor fallback %d/%d',n,m.numel()//9)
             return u,s
         except Exception as exc:
             LOG.warning('[SHARP VR Video] Factor frame fallback: %s',exc)
+    solver_frame('reference_fallback' if selected in choices else 'reference',0,m.numel()//9)
     return reference(m)
 
 # Experimental visual compatibility, separate from exact solver qualification.

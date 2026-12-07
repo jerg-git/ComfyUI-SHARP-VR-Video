@@ -27,6 +27,9 @@ ENGINE_NAME = 'sharp_fp16_rtx_1_7_1_116.engine'
 _state = None
 _seen = set()
 _validated_engine = False
+_stream = None
+_stream_decisions = {}
+_stream_identity = None
 
 
 def folder(config):
@@ -40,15 +43,17 @@ def folder(config):
 
 
 def release():
-    global _state, _validated_engine
+    global _state, _validated_engine, _stream, _stream_identity
     _validated_engine = False
     if _state is not None:
         torch.cuda.synchronize(_state[0][1])
         _state = None
+    _stream = None
+    _stream_identity = None
 
 
 def load(config, device):
-    global _state
+    global _state, _stream_identity
     device = torch.device(device)
     if device.type != 'cuda' or os.name != 'nt':
         raise RuntimeError('TensorRT for RTX backend requires Windows NVIDIA CUDA.')
@@ -97,9 +102,83 @@ def load(config, device):
         for name in names:
             if tuple(context.get_tensor_shape(name)) != EXPECTED[name]:
                 raise RuntimeError(f'Unexpected tensor shape: {name}')
+    stat = path.stat()
+    _stream_identity = (str(path), stat.st_size, stat.st_mtime_ns, str(device))
     _state = (key, trt, logger, runtime, engine, context, names)
     log.info('[SHARP VR Video] TensorRT RTX engine ready in %.2fs (%s)', time.perf_counter()-start, path)
     return _state
+
+
+def _execute(context, stream, caller):
+    if stream != caller:
+        stream.wait_stream(caller)
+    if not context.execute_async_v3(stream.cuda_stream):
+        raise RuntimeError('TensorRT RTX inference failed; switch to PyTorch and restart ComfyUI.')
+    # Preserve the existing synchronous lifetime contract for bindings and outputs.
+    stream.synchronize()
+
+
+def _stream_key(device):
+    return _stream_identity
+
+
+def _run_stream(context, tensors, inputs, device):
+    global _stream
+    from .essentials_report import record
+    caller = torch.cuda.current_stream(device)
+    if os.getenv('SHARP_VR_TRT_STREAM', 'auto') == 'legacy':
+        _execute(context, caller, caller)
+        record(trt_stream={'selected':'legacy_override'})
+        return
+    if caller.cuda_stream != 0:
+        _execute(context, caller, caller)
+        record(trt_stream={'selected':'existing_nondefault'})
+        return
+    key = _stream_key(device)
+    decision = _stream_decisions.get(key)
+    if decision is None or decision['selected'] == 'dedicated':
+        if _stream is None:
+            try:
+                _stream = torch.cuda.Stream(device=device)
+            except Exception:
+                decision = {'selected':'legacy', 'reason':'stream_creation_unavailable'}
+                _stream_decisions[key] = decision
+    if decision is None:
+        # One-time engine qualification, independent of the report switch.
+        # Warm both streams, then compare synchronized wall times on the same
+        # bindings. Exact sampled output agreement is intentionally conservative.
+        _execute(context, caller, caller)
+        try:
+            _execute(context, _stream, caller)
+        except Exception:
+            _stream.synchronize(); caller.synchronize()
+            _execute(context, caller, caller)
+            decision = {'selected':'legacy','reason':'candidate_execution_rejected'}
+            _stream_decisions[key] = decision
+            log.info('[SHARP VR Video] TensorRT stream: legacy; candidate execution rejected')
+            record(trt_stream=decision)
+            return
+        start = time.perf_counter(); _execute(context, caller, caller); legacy = time.perf_counter()-start
+        samples = {n:t[0,::32].clone() for n,t in tensors.items() if n not in inputs}
+        caller.synchronize()
+        try:
+            start = time.perf_counter(); _execute(context, _stream, caller); dedicated = time.perf_counter()-start
+        except Exception:
+            _stream.synchronize(); caller.synchronize()
+            _execute(context, caller, caller)
+            decision = {'selected':'legacy','reason':'candidate_execution_rejected'}
+            _stream_decisions[key] = decision
+            record(trt_stream=decision)
+            return
+        equal = all(torch.equal(tensors[n][0,::32],v) for n,v in samples.items())
+        selected = 'dedicated' if equal and dedicated < .98*legacy else 'legacy'
+        decision = {'selected':selected, 'legacy_seconds':legacy,'dedicated_seconds':dedicated,'sample_exact':equal}
+        _stream_decisions[key] = decision
+        log.info('[SHARP VR Video] TensorRT stream: %s; legacy=%.4fs dedicated=%.4fs sampled_exact=%s',selected,legacy,dedicated,equal)
+        if selected == 'legacy': _execute(context, caller, caller)
+    else:
+        _execute(context, _stream if decision['selected']=='dedicated' else caller, caller)
+    record(trt_stream=decision)
 
 
 def predict(config, image_np, f_px, device, profile):
@@ -126,12 +205,7 @@ def predict(config, image_np, f_px, device, profile):
                 raise RuntimeError(f'TRT binding failed: {name}')
         if profile is not None:
             profile.mark('input_model')
-        stream = torch.cuda.current_stream(device)
-        if not context.execute_async_v3(stream.cuda_stream):
-            raise RuntimeError('TensorRT RTX inference failed; switch to PyTorch and restart ComfyUI.')
-        # Keep all input/output allocations alive through inference. This also
-        # surfaces execution failures at the frame that caused them.
-        stream.synchronize()
+        _run_stream(context, tensors, inputs, device)
         if profile is not None:
             profile.mark('encode')  # whole TRT forward, not just the encoder
             profile.mark('decode')  # zero, no separate decoder stage

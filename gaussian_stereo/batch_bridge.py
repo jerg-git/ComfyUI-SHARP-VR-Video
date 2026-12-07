@@ -47,6 +47,27 @@ def _supplement_dedicated(item):
     return bool(dedicated and all(wid in active for wid in dedicated))
 
 
+def _needs_secondary_locked(item, worker_id, now):
+    job = item['job']
+    if item['event'].is_set() or job.get('parallel_workers', 1) < 2 or job.get('benchmark_workers'):
+        return False
+    def eligible(info):
+        return (info.get('shared') and now-info['last_seen'] < 30
+                and (not job.get('packed') or info.get('packed'))
+                and (not job.get('center_size') or info.get('multiview'))
+                and (not job.get('render_experiment') or info.get('renderexp')))
+    return eligible(_workers[worker_id]) and sum(eligible(v) for v in _workers.values()) < 2
+
+
+def worker_diagnostics():
+    with _lock:
+        now = time.monotonic()
+        _prune_workers(now)
+        return [{'worker': wid[:12], 'last_seen_seconds': round(now-v['last_seen'],3),
+                 **{k:v.get(k) for k in ('shared','dedicated','secondary','packed','multiview','renderexp','visibility','launch_hint','browser')}}
+                for wid,v in _workers.items()]
+
+
 def register_routes():
     global _registered
     if _registered:
@@ -76,6 +97,12 @@ async def _next(request):
     shared_worker = request.query.get("worker") == "1"
     dedicated = shared_worker and request.query.get("dedicated") == "1"
     secondary = shared_worker and request.query.get("secondary") == "1"
+    visibility = request.query.get("visibility", "unknown")
+    if visibility not in ("visible", "hidden", "prerender"): visibility = "unknown"
+    launch_hint = "optimized" if request.query.get("optimized") == "1" else "ordinary"
+    browser = request.query.get("browser", "unknown")
+    if browser not in ("chrome", "edge", "firefox", "safari"): browser = "unknown"
+    can_bootstrap = shared_worker and not dedicated and not secondary and request.query.get("secondary_started") != "1"
     # Long polling keeps browser timers out of the normal frame dispatch path.
     # Short requests from old viewers remain compatible.
     packed_capable = shared_worker and request.query.get("packed") == "1"
@@ -86,24 +113,28 @@ async def _next(request):
         with _lock:
             now = time.monotonic()
             _prune_workers(now)
-            _workers[worker_id] = {"last_seen": now, "shared": shared_worker, "dedicated": dedicated, "packed": packed_capable, "multiview": multiview_capable, "renderexp": renderexp_capable, "secondary": secondary}
+            _workers[worker_id] = {"last_seen": now, "shared": shared_worker, "dedicated": dedicated, "packed": packed_capable, "multiview": multiview_capable, "renderexp": renderexp_capable, "secondary": secondary, "visibility": visibility, "launch_hint": launch_hint, "browser": browser}
             if dedicated:
                 _dedicated_seen = now
             if packed_capable:
                 _packed_seen[dedicated] = now
             prefer_dedicated = (not dedicated and shared_worker and _dedicated_seen is not None
                                 and now - _dedicated_seen < 10)
+            want_secondary = can_bootstrap and any(_needs_secondary_locked(item, worker_id, now) for item in _pending.values())
             for item in _pending.values():
                 if prefer_dedicated and not item["job"].get("benchmark_workers") and not _supplement_dedicated(item):
                     continue
                 if (shared_worker or item["job"]["node_id"] == node_id) and not item["claimed"] and not item["event"].is_set() and (not item["job"].get("packed") or packed_capable) and (not item["job"].get("center_size") or multiview_capable) and (not item["job"].get("render_experiment") or renderexp_capable) and (not secondary or item["job"].get("parallel_workers", 1) > 1) and (not item["job"].get("benchmark_workers") or worker_id in item["job"]["benchmark_workers"]):
                     item["claimed"] = True
                     item["claimed_by"] = worker_id
+                    item["claim_visibility"] = visibility
                     item["claimed_at"] = time.perf_counter()
                     total, queued, active = _queue_snapshot_locked()
                     item["active_at_claim"] = active
                     log.debug("[SHARP VR Video] Worker %s claimed job %s (queued=%d, active=%d, total=%d, dedicated=%s, packed=%s)", worker_id[:8], item["job"]["id"][:8], queued, active, total, dedicated, packed_capable)
-                    return web.json_response({"job": item["job"]}, headers={"Cache-Control": "no-store"})
+                    return web.json_response({"job": item["job"], "want_secondary": bool(want_secondary)}, headers={"Cache-Control": "no-store"})
+        if want_secondary:
+            return web.json_response({"job": None, "want_secondary": True}, headers={"Cache-Control": "no-store"})
         if now >= deadline:
             return web.json_response({"job": None}, headers={"Cache-Control": "no-store"})
         transport = request.transport
@@ -388,6 +419,7 @@ def finish_capture(ticket, browser_timings=None):
             browser_timings["claim_wait"] = item.get("claimed_at", item["submitted_at"]) - item["submitted_at"]
             browser_timings["worker"] = str(item.get("claimed_by", "unknown"))[:12]
             browser_timings["active_at_claim"] = item.get("active_at_claim", 1)
+            browser_timings["visibility"] = item.get("claim_visibility", "unknown")
         return item["result"]
     finally:
         cancel_capture(ticket)

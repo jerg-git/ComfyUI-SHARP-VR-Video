@@ -15,7 +15,7 @@ const EXTENSION_FOLDER = (() => {
 
 console.log("[Gaussian Stereo] Loading extension...");
 
-const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-042`;
+const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-043`;
 function startSharedRenderer(secondary = false) {
     // This belongs to the document, not to a graph or a DOM widget.
     const id = secondary ? 'sharp-vr-video-shared-renderer-2' : 'sharp-vr-video-shared-renderer';
@@ -61,6 +61,13 @@ app.registerExtension({
                     if (widget && Object.hasOwn(aliases, widget.value)) widget.value = aliases[widget.value];
                 }
                 if (nodeData.name === "SharpVRVideoBatch") {
+                    const report = this.widgets?.find(w => w.name === "essentials_report");
+                    if (report) {
+                        const saved = arguments[0];
+                        const index = this.widgets.indexOf(report);
+                        const value = saved?.widgets_values_named?.essentials_report ?? saved?.widgets_values?.[index];
+                        report.value = value === true || value === 1 || value === "true" || value === "1";
+                    }
                     const widget = this.widgets?.find(w => w.name === "stabilization_strength");
                     if (widget) {
                         widget.label = "Temporal Detail Stabilization";

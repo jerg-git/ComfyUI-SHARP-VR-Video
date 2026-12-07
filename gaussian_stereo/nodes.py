@@ -11,6 +11,7 @@ from pathlib import Path
 import threading
 
 import folder_paths
+from .essentials_report import report_run, record as report_record, concurrency_limited
 
 
 _TEMP_PLY_BY_NODE = {}
@@ -385,6 +386,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 "render_workers": ("COMBO", {"options": ["2 (default)", "1 (compatibility)"], "default": "2 (default)",
                     "tooltip": "Two permits two simultaneous stereo frame jobs with automatic embedded workers; inference stays single-frame. More GPU/RAM usage. Use 1 for compatibility."}),
                 "stabilization_strength": ("BOOLEAN", {"default":True,"display_name":"Temporal Detail Stabilization","label_on":"On","label_off":"Off", "tooltip": "Reduces fine-detail stereoscopic jitter. Automatically calibrates once per video. Turn Off for faster conversion or non-neutral camera settings."}),
+                "essentials_report": ("BOOLEAN", {"default":False,"display_name":"Essentials report","label_on":"On","label_off":"Off","tooltip":"Save normal-run performance diagnostics to output/SHARP_reports. No extra benchmark passes or imagery."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"}}
     RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT")
@@ -402,6 +404,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
     @classmethod
     def IS_CHANGED(cls, **kwargs): return float("nan")
 
+    @report_run
     def run_batch(self, model, image, focal_length_mm=35.0, frame_timeout_seconds=180,
                   unique_id=None, stereo_preset="VR Life-size / Mixed Shots",
                   custom_baseline_mm=60.0, custom_convergence_m=2.5,
@@ -414,7 +417,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                   camera_orbit_pitch_mode="Fixed", camera_orbit_pitch_pattern=DEFAULT_CAMERA_PATTERN,
                   video_info=None, audio=None, fallback_fps=24.0, prompt=None, meta_batch=None,
                   output_resolution="Source", custom_output_height=2160, render_workers="2 (default)",
-                  stabilization_strength=False):  # Missing legacy API input remains Off.
+                  stabilization_strength=False, essentials_report=False):  # Missing legacy API input remains Off.
         import io
         import time
         import numpy as np
@@ -507,6 +510,8 @@ class SharpVRVideoBatch(GaussianStereoPreview):
         warm_totals = dict.fromkeys(totals, 0.0)
         warm_count = 0
         warm_started = None
+        warm_wait = 0.0
+        visibility_counts = {}
         load_samples = 0
         load_fetch = load_parse = load_total = fast_count = direct_count = shared_count = packed_count = 0.0
         browser_samples = 0
@@ -522,6 +527,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
         logging.getLogger(__name__).info("[SHARP VR Video] Capture: output tensor %.2f GiB, RGBA %.2f MiB/frame; raw limit %d MiB; max %d render job(s) in flight", output_gib, sbs_width * output_height * 4 / 2**20, RAW_LIMIT_BYTES // 2**20, capacity)
         if output_gib > 4:
             logging.getLogger(__name__).warning("[SHARP VR Video] Large output batch; consider reducing VHS frames_per_batch to 16 or 32")
+        if essentials_report: report_record(source_size=[width,height], eye_size=[output_width,output_height], frames=count, chunk_offset=offset, final_chunk=bool(final), timeline_valid=timeline_valid, stabilization=stabilize, workers_requested=capacity, projection=projection_mode, splat_scale=splat_size_scale, depth_scale=depth_scale, requested_backend=model.get("inference_backend", "PyTorch"), precision=model.get("dtype", "unknown"))
         pending = deque()
         batch_started = time.perf_counter()
         wait_total = 0.0
@@ -537,7 +543,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
         def collect(capture, i):
             ticket, expected_single = capture
             nonlocal out, raw_frames, browser_samples, load_samples, warm_started, warm_count, active_peak, concurrent_claims
-            nonlocal load_fetch, load_parse, load_total, fast_count, direct_count, shared_count, packed_count, wait_total
+            nonlocal load_fetch, load_parse, load_total, fast_count, direct_count, shared_count, packed_count, wait_total, warm_wait
             browser_timings = {}
             waiting = time.perf_counter()
             captured = finish_capture(ticket, browser_timings)
@@ -545,6 +551,10 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 raise RuntimeError("Renderer did not execute single-context capture; reload ComfyUI or set SHARP_VR_SINGLE_CONTEXT=0")
             decoded_started = time.perf_counter()
             wait_total += decoded_started - waiting
+            if i >= 5: warm_wait += decoded_started - waiting
+            if essentials_report:
+                visibility = str(browser_timings.get("visibility", "unknown"))
+                visibility_counts[visibility] = visibility_counts.get(visibility, 0) + 1
             for key in capture_detail:
                 if key in browser_timings:
                     capture_detail[key] += browser_timings[key]
@@ -633,6 +643,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                     cancel_capture(capture[0])
                 from .sharp_rtx_test import resolve_batch_backend
                 batch_model = resolve_batch_backend(model, meta_batch, unique_id, offset, timeline_valid)
+                if essentials_report: report_record(actual_backend=batch_model.get("inference_backend", "unknown"), packed_eligible=packed_video, single_context_eligible=optimized)
                 if stabilize:
                     from . import stabilization_tuning as tuning
                     signature=(width,height,output_width,output_height,strength,focal_length_mm,tuple(sorted(stereo.items())))
@@ -761,8 +772,32 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                 int(direct_count), load_samples, int(shared_count), load_samples, int(packed_count), load_samples)
         logging.getLogger(__name__).info("[SHARP VR Video] Capture detail: %s; raw=%d, PNG=%d; workers=%s", ", ".join(f"{k}={capture_detail[k]/capture_samples[k]/(2**20 if k == 'transfer_bytes' else 1):.3f}{' MiB' if k == 'transfer_bytes' else 's'}" for k in capture_detail if capture_samples[k]), raw_frames, count-raw_frames, worker_counts)
         logging.getLogger(__name__).info("[SHARP VR Video] Worker concurrency: requested=%d, distinct=%d, peak active claims=%d, overlapping claims=%d/%d", capacity, len(worker_counts), active_peak, concurrent_claims, count)
+        warm_elapsed = max(0.0, batch_started + totals["total"] - warm_started) if warm_started is not None else 0.0
+        limited = concurrency_limited(count, wait_total, totals["total"], warm_count, warm_wait, warm_elapsed)
         if capacity == 2 and (len(worker_counts) < 2 or active_peak < 2):
-            logging.getLogger(__name__).warning("[SHARP VR Video] Two-worker mode did not observe simultaneous claims; keep the ComfyUI page visible or use two dedicated renderer windows. Rendering can continue with one worker.")
+            if limited:
+                logging.getLogger(__name__).warning("[SHARP VR Video] One renderer active and material warm browser wait; keep renderer visible/uncovered or try two dedicated windows. Additional workers may help.")
+            else:
+                logging.getLogger(__name__).info("[SHARP VR Video] No simultaneous claims; insufficient measured warm browser wait to flag a concurrency bottleneck.")
+        if essentials_report:
+            try:
+                from . import batch_bridge as bridge
+                from .renderer_launcher import launcher_diagnostics
+                report_record(conversion_seconds=totals["total"], mean_seconds={k:v/count for k,v in totals.items()},
+                    warm_frames=warm_count, warm_completion_seconds_per_frame=warm_elapsed/warm_count if warm_count else None,
+                    warm_mean_seconds={k:v/warm_count for k,v in warm_totals.items() if k != "total"} if warm_count else {},
+                    exposed_browser_wait_seconds_per_frame=wait_total/count, warm_exposed_browser_wait_seconds_per_frame=warm_wait/warm_count if warm_count else None,
+                    reconstruction_seconds={k:v/reconstruction_samples for k,v in reconstruction_stages.items()} if reconstruction_samples else {},
+                    geometry_seconds={k:v/geometry_samples for k,v in geometry_stages.items()} if geometry_samples else {},
+                    browser_seconds={k:v/browser_samples for k,v in browser_stages.items()} if browser_samples else {},
+                    capture_detail_mean={k:v/capture_samples[k] for k,v in capture_detail.items() if capture_samples[k]},
+                    worker_frame_counts=worker_counts, peak_active_claims=active_peak, overlapping_claims=concurrent_claims,
+                    concurrency_bottleneck_signal=bool(capacity == 2 and (len(worker_counts) < 2 or active_peak < 2) and limited), raw_frames=raw_frames, packed_frames=int(packed_count), direct_frames=int(direct_count),
+                    shared_frames=int(shared_count), fast_parser_frames=int(fast_count), frame_visibility=visibility_counts,
+                    renderer_pool=bridge.worker_diagnostics(), launcher=launcher_diagnostics(),
+                    stabilization_worker_seconds_per_frame=processor.seconds/max(1,processor.completed) if processor else None)
+            except Exception as exc:
+                report_record(telemetry_error=type(exc).__name__)
         if warm_count and warm_started is not None:
             logging.getLogger(__name__).info("[SHARP VR Video] Warm detail (exclude first 5 frames; %d frames): reconstruct=%.3f, export=%.3f, browser=%.3f, pixels+tensor=%.3f, completion interval=%.3f s/frame", warm_count, *(warm_totals[k]/warm_count for k in ("reconstruct", "export", "browser", "decode")), (batch_started + totals["total"] - warm_started)/warm_count)
         try:

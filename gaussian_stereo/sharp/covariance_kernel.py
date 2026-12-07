@@ -93,14 +93,21 @@ def _timed(fn, m):
     return result, time.perf_counter()-start
 
 
+try:
+    from ..essentials_report import solver_frame
+except ImportError:
+    def solver_frame(*args): pass
+
 def solve(m):
     """Return U and descending nonnegative singular values, same shape as SVD."""
     if (not m.is_cuda or m.dtype != torch.float32 or m.shape[-2:] != (3,3)
             or os.environ.get('SHARP_VR_COV_KERNEL', '1') == '0'):
+        solver_frame("legacy_svd",0,m.numel()//9)
         return _reference(m)
     key = (m.device.index, m.shape, m.dtype)
     mode = _DECISION.get(key)
     if mode == 'svd':
+        solver_frame('legacy_svd',0,m.numel()//9)
         return _reference(m)
     if mode == 'jacobi':
         try:
@@ -109,10 +116,12 @@ def solve(m):
                 LOG.warning('[SHARP VR Video] CUDA covariance kernel: high fallback count %d; frame used SVD', rejected)
             elif rejected:
                 LOG.debug('[SHARP VR Video] CUDA covariance kernel: SVD fallback %d/%d', rejected, m.numel()//9)
+            solver_frame("legacy_jacobi" if used else "legacy_svd_fallback",rejected,m.numel()//9)
             return u, s
         except Exception as exc:
             _DECISION[key] = 'svd'
             LOG.warning('[SHARP VR Video] CUDA covariance kernel disabled: %s', exc)
+            solver_frame("legacy_svd_fallback",0,m.numel()//9)
             return _reference(m)
     try:
         # Compile and warm the kernel on a small real-data subset before the
@@ -129,8 +138,10 @@ def solve(m):
         LOG.info('[SHARP VR Video] CUDA covariance kernel: %s (SVD=%.3fs, checked Jacobi=%.3fs, fallback=%d/%d, max covariance error=%.3g, max relative scale error=%.3g)',
                  'Jacobi selected' if choose else 'SVD retained', t_ref, t_new, rejected, m.numel()//9, ec, es)
         # Use the selected solver for the calibration frame too.
+        solver_frame("legacy_jacobi" if choose else "legacy_svd",rejected,m.numel()//9)
         return (u, s) if choose else (ru, rs)
     except Exception as exc:
         _DECISION[key] = 'svd'
         LOG.warning('[SHARP VR Video] CUDA covariance kernel unavailable; using SVD (%s)', exc)
+        solver_frame('legacy_svd_fallback',0,m.numel()//9)
         return _reference(m)

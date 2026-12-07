@@ -4,14 +4,13 @@ Convert 2D videos into full side-by-side (SBS) stereoscopic 3D videos for VR usi
 
 Independent, experimental fork of [ComfyUI-SHARP-Gaussian-Stereo](https://github.com/Well-Made/ComfyUI-SHARP-Gaussian-Stereo). Not affiliated with Apple.
 
-## What's new in v0.4.2
+## What's new in v0.4.3
 
-- More robust, automatically qualified factor-based covariance solver: native CuPy, Torch Jacobi or direct SVD.
-- Extended batch camera far plane to reduce clipping of distant splats without compressing geometry.
-- Improved size-only PLY handling and two-worker scheduling.
-- No new mandatory dependencies, workflow changes or TensorRT engine rebuilds. Restart ComfyUI and hard-refresh after updating.
-
-On one RTX 5080 test clip, warm throughput improved by about 10% versus the legacy control, with no noticeable VR quality regression. Gains depend on footage and hardware; the original reported RTX 4080 failure cases remain unverified with this release.
+- **Essentials report** toggle on the Batch node (Off by default): normal-run performance diagnostics, no extra benchmark passes or video/image exports.
+- TensorRT tests a dedicated CUDA stream once per engine/device per ComfyUI process; selects it only if sampled outputs agree exactly and the measured time improves. Existing stream remains the fallback. No engine rebuild.
+- Demand-driven second-worker bootstrap and a warm-browser-wait-aware concurrency warning. One active worker is normal when inference limits throughput.
+- Optimized Windows launcher checks its browser process flags where possible. Keep the renderer **visible, uncovered and not minimized**, even with the optimized launcher.
+- No new mandatory dependencies. Restart ComfyUI and hard-refresh all renderer pages after updating.
 
 ## Installation
 
@@ -91,15 +90,20 @@ For faster inference, reuse your existing compatible setup or download `SHARP-VR
 
 Restart, select FP16 and `Auto` in the Model Loader. Auto uses a compatible local engine if initialized successfully, otherwise PyTorch. A custom engine folder can be supplied via `rtx_test_folder`. Preview uses PyTorch. Explicit TensorRT requires a working engine; use PyTorch if setup fails. TensorRT and PyTorch outputs are not numerically identical. Tested on Windows Portable / RTX 5080; other setups may need adaptation.
 
+## Essentials performance report
+
+Turn **Essentials report** On on SHARP VR Video Batch, then queue your usual workflow. The console prints the path to a small `*-essentials.jsonl` file in `ComfyUI/output/SHARP_reports/`. Each line is one completed or failed SHARP invocation; VHS Meta Batch chunks append to the same file for the video. Share this file (no footage, prompts, model paths or raw browser command lines). It includes environment versions, settings, actual backend, solver calls/fallbacks, normal stage and warm timings, exposed browser wait, worker pool/claims, renderer visibility and optimized launch flag inspection when available. Solver calls include existing calibration passes. Node timings exclude VHS loading/encoding; warm completion is measured after five collected frames, not a full end-to-end video rate. A first-use TensorRT stream qualification is separate from reporting and can add a few forward passes once per engine/device per process. Set `SHARP_VR_TRT_STREAM=legacy` before startup to bypass it if needed. No advanced diagnostic/benchmark mode is added.
+
 ## Troubleshooting & limitations
 
-- Keep a browser renderer open and visible. If rendering stalls, use **Open dedicated SHARP renderer** or **Launch optimized renderer (Windows)** before queueing. Do not close/reload the active renderer mid-job. Windows automatically requests display-awake protection during rendering, but suspension is still possible.
+- Keep a browser renderer open, visible, uncovered and not minimized. Even the optimized launcher cannot guarantee equal WebGL performance when covered. If flags are missing, close all windows of that dedicated profile while idle and relaunch. For manual launch, check the command line at `chrome://version` or `edge://version`. A visible document state does not prove a window is uncovered. If rendering stalls, use **Open dedicated SHARP renderer** or **Launch optimized renderer (Windows)** before queueing. Do not close/reload the active renderer mid-job. Windows automatically requests display-awake protection during rendering, but suspension is still possible.
 - If stabilization is unavailable, check the neutral camera settings above. Update/restart and hard-refresh. For debugging, set `SHARP_VR_PACKED=0` to disable packed export, `SHARP_VR_FACTOR_NATIVE=0` to skip the native factor kernel, or `SHARP_VR_FACTOR_SOLVER=legacy` to restore the previous covariance path. On that legacy path, `SHARP_VR_COV_KERNEL=0` disables its optional kernel. Set before launching ComfyUI; remove overrides to restore defaults.
 - If silent clips produce VHS audio-cache warnings, leave loader AUDIO disconnected; check the final output. Long batches can consume significant RAM; reduce Meta Batch size if needed.
 - Monocular reconstruction may flicker or expose missing geometry; this is stereo video, not 6DoF volumetric video. VR depth is approximate; test for comfort. Broad GPU/browser compatibility, long-video regressions and the originally reported RTX 4080 cases remain unverified.
 
 ## Earlier releases — at a glance
 
+- **v0.4.2:** factor-based covariance solver, far-plane extension, PLY size handling and scheduling improvements.
 - **v0.4.1:** compatibility hotfix for ordinary PLY fallback.
 - **v0.4.0:** temporal detail stabilization, automatic calibration, faster compatible stereo rendering.
 - **v0.3.0:** high-resolution per-eye rendering, two embedded workers, optional TensorRT.

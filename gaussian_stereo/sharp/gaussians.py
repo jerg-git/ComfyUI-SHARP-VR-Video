@@ -199,6 +199,9 @@ def decompose_covariance_matrices(
         from .covariance_kernel import solve
         rotations, singular_values_2 = solve(covariance_matrices)
     else:
+        if dense_postprocess:
+            from ..essentials_report import solver_frame
+            solver_frame("legacy_svd",0,covariance_matrices.numel()//9)
         rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
     if profile is not None:
         profile.mark("unproject_svd")
