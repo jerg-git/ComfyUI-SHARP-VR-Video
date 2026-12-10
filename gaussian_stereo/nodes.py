@@ -670,9 +670,10 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                     center_dims=engine.size
                     logging.getLogger(__name__).info('[SHARP VR Video] Stabilization reference: %dx%d (%d pixels; %s)', *center_dims,center_dims[0]*center_dims[1], 'locked from first chunk' if offset else 'locked for video')
                     logging.getLogger(__name__).info("[SHARP VR Video] Stabilization backend: %s (actual=%s)", engine.execution_mode,engine.accel.device)
-                    processor=stab.OrderedProcessor(engine,write_stabilized,comfy.model_management.throw_exception_if_processing_interrupted,2 if overlap else 0)
+                    processor=stab.OrderedProcessor(engine,write_stabilized,comfy.model_management.throw_exception_if_processing_interrupted,2 if overlap else 0,telemetry=essentials_report)
                 logging.getLogger(__name__).info('[SHARP VR Video] Renderer=%s; stabilization=%s', 'single-context when packed, compatible otherwise' if optimized else 'compatible','On' if stabilize else 'Off')
                 batch_started = time.perf_counter()  # Report conversion separately from calibration/startup.
+                conversion_cpu_start = time.process_time() if essentials_report else None
                 frames = video_inference_frames(batch_model, image, focal_length_mm, packed_video=packed_video)
                 for i, (ply, ext, intr, timings) in enumerate(frames):
                     comfy.model_management.throw_exception_if_processing_interrupted()
@@ -735,6 +736,8 @@ class SharpVRVideoBatch(GaussianStereoPreview):
                     logging.getLogger(__name__).warning("[SHARP VR Video] Chunk cache cleanup failed", exc_info=True)
         totals["total"] = time.perf_counter() - batch_started
         if processor:
+            schedule_metrics=processor.finish_metrics(totals['total']/count,totals['reconstruct']/count,totals['browser']/count)
+            if essentials_report:report_record(stabilization_detail=processor.diagnostics(),stabilization_schedule_metrics=schedule_metrics)
             logging.getLogger(__name__).info("[SHARP VR Video] Stabilization: %d frames, %.3f s/frame worker time (overlapped); strength=%d%%", processor.completed, processor.seconds / max(1,processor.completed), strength)
             n=max(1,processor.completed)
             logging.getLogger(__name__).info("[SHARP VR Video] Stabilization detail (s/frame): %s; accelerator=%s; %s", ", ".join(f"{k}={v/n:.3f}" for k,v in processor.stages.items()),processor.engine.accel.device, ", ".join(f"{k}={(v-processor.accel_start.get(k,0.))/n:.3f}" for k,v in processor.engine.accel.seconds.items()))
@@ -783,7 +786,7 @@ class SharpVRVideoBatch(GaussianStereoPreview):
             try:
                 from . import batch_bridge as bridge
                 from .renderer_launcher import launcher_diagnostics
-                report_record(conversion_seconds=totals["total"], mean_seconds={k:v/count for k,v in totals.items()},
+                report_record(conversion_seconds=totals["total"], conversion_process_cpu_seconds=time.process_time()-conversion_cpu_start if conversion_cpu_start is not None else None, mean_seconds={k:v/count for k,v in totals.items()},
                     warm_frames=warm_count, warm_completion_seconds_per_frame=warm_elapsed/warm_count if warm_count else None,
                     warm_mean_seconds={k:v/warm_count for k,v in warm_totals.items() if k != "total"} if warm_count else {},
                     exposed_browser_wait_seconds_per_frame=wait_total/count, warm_exposed_browser_wait_seconds_per_frame=warm_wait/warm_count if warm_count else None,

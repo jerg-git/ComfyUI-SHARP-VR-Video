@@ -3,6 +3,7 @@ No global anchor, geometry editing, frame lookahead, or new model.
 """
 import io
 import math
+import os
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -84,16 +85,23 @@ def candidate(w,h,strength=100,size=None,mode="reference"):
         # Separate per-eye CPU proposal state; composition stays on the selected device.
         engine.eye_accelerators=[Acceleration('cpu'),Acceleration('cpu')]
         for a in engine.eye_accelerators:a.surface_planar=True
-        if mode in ('cpu_parallel','cpu_full_parallel'):engine.eye_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='sharp-eye')
+        if mode in ('cpu_parallel','cpu_full_parallel'):
+            engine.eye_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='sharp-eye')
+            from .stabilization_schedule import EyeSchedule
+            engine.eye_schedule=EyeSchedule()
     return engine
 
 
 class OrderedProcessor:
     """One temporal owner, at most two outstanding frames, ordered writes."""
-    def __init__(self,engine,write,interrupt,depth=2):
+    def __init__(self,engine,write,interrupt,depth=2,telemetry=False):
         self.engine=engine;self.write=write;self.interrupt=interrupt
         self.depth=depth;self.pending=deque();self.seconds=0.;self.completed=0;self.stages={};self.accel_start=dict(getattr(getattr(engine,"accel",None),"seconds",{}))
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='sharp-stabilize') if depth else None
+        self.telemetry=telemetry;self.queue_wait=0.;self.drain_wait=0.;self.write_seconds=0.;self.line_counts={};self.worker_times=[];self.peak_pending=0
+        self.schedule=getattr(engine,'eye_schedule',None)
+        self.eye_mode,self.eye_reason=self.schedule.begin() if self.schedule is not None else ('not_applicable','fixed_backend')
+        if self.schedule is not None:engine.serial_eyes=self.eye_mode=='serial' 
     def _process(self,source,center,raw):
         import torch
         self.interrupt()
@@ -102,7 +110,15 @@ class OrderedProcessor:
         if isinstance(detail,dict):
             for name,value in {"disparity":detail.get("disparity_seconds",0.),"residual":detail.get("residual_seconds",0.),**detail.get("stage_seconds",{})}.items():
                 self.stages[name]=self.stages.get(name,0.)+float(value)
-        self.seconds+=time.perf_counter()-t;self.completed+=1
+            for row in detail.get('redistribution',[]):
+                for name in ('lines_detected','lines_considered','lines_bound_rejected','lines_accepted'):
+                    self.line_counts[name]=self.line_counts.get(name,0)+int(row.get(name,0))
+            for row in detail.get('width_coherence',[]):
+                for name in ('pairs_detected','pairs_accepted'):
+                    self.line_counts[name]=self.line_counts.get(name,0)+int(row.get(name,0))
+        elapsed=time.perf_counter()-t
+        self.seconds+=elapsed;self.completed+=1
+        if self.telemetry:self.worker_times.append(elapsed)
         return out
     def submit(self,i,source,center,raw):
         self.interrupt()
@@ -110,10 +126,28 @@ class OrderedProcessor:
             self.write(i,self._process(source,center,raw));return
         if len(self.pending)>=self.depth:self.collect()
         self.pending.append((i,self.pool.submit(self._process,source,center,raw)))
-    def collect(self):
-        i,f=self.pending.popleft();self.interrupt();self.write(i,f.result())
+        self.peak_pending=max(self.peak_pending,len(self.pending))
+    def collect(self,draining=False):
+        i,f=self.pending.popleft();self.interrupt();t=time.perf_counter();result=f.result();wait=time.perf_counter()-t
+        if draining:self.drain_wait+=wait
+        else:self.queue_wait+=wait
+        t=time.perf_counter();self.write(i,result);self.write_seconds+=time.perf_counter()-t
     def drain(self):
-        while self.pending:self.collect()
+        while self.pending:self.collect(draining=True)
+    def finish_metrics(self,completion,reconstruct,browser):
+        n=max(1,self.completed)
+        metrics=dict(frames=self.completed,completion=completion,worker=self.seconds/n,queue_wait=self.queue_wait/n,lines=self.line_counts.get('lines_detected',0)/n,reconstruct=reconstruct,browser=browser)
+        if self.schedule is not None:self.schedule.finish(metrics)
+        return metrics
+    def diagnostics(self):
+        n=max(1,self.completed)
+        accel=getattr(self.engine,'accel',None)
+        return dict(exact_proposal_optimizations=os.environ.get('SHARP_VR_STAB_LEGACY')!='1',backend=getattr(self.engine,'execution_mode','unknown'),composition_device=getattr(accel,'device','unknown'),analysis_size=list(getattr(self.engine,'size',())),eye_schedule=self.eye_mode,eye_schedule_reason=self.eye_reason,
+                    next_eye_schedule=self.schedule.begin()[0] if self.schedule else None,next_eye_schedule_reason=self.schedule.begin()[1] if self.schedule else None,
+                    completed=self.completed,queue_wait_seconds_per_frame=self.queue_wait/n,drain_wait_seconds_per_frame=self.drain_wait/n,output_write_seconds_per_frame=self.write_seconds/n,peak_pending=self.peak_pending,
+                    stage_seconds_per_frame={k:v/n for k,v in self.stages.items()},line_pair_totals=self.line_counts,
+                    worker_seconds_quantiles=dict(zip(('p50','p95','max'),map(float,np.percentile(self.worker_times,[50,95,100])))) if self.worker_times else {},
+                    proposal_devices=[a.device for a in getattr(self.engine,'eye_accelerators',[])])
     def close(self):
         if self.pool:self.pool.shutdown(wait=True,cancel_futures=True);self.pool=None
         self.pending.clear()

@@ -20,6 +20,13 @@ try:
 except Exception:
     pass
 
+# Private handoff only: opt in to the RC2 benchmark workflow before startup.
+import os as _os
+if _os.environ.get("SHARP_VR_PRIVATE_VALIDATION", "0") == "1":
+    from .gaussian_stereo.private_validation import SharpVRVideoValidate
+    NODE_CLASS_MAPPINGS["SharpVRVideoValidate"] = SharpVRVideoValidate
+    NODE_DISPLAY_NAME_MAPPINGS["SharpVRVideoValidate"] = "SHARP VR Video - Private Validation"
+
 WEB_DIRECTORY = "./web"
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

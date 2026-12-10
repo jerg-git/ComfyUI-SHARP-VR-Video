@@ -4,6 +4,7 @@ are visited. Robust medians and depth/conflict gates retain the reference math.
 The dense propagation/envelope and final RGB composition use existing CUDA.
 """
 import time
+import os
 import cv2
 import numpy as np
 from .ipd_surface import propagate
@@ -51,6 +52,11 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
     # Prefer long structures; bounded work and no orientation preference.
     order=np.argsort(-lengths)[:256];acc=np.zeros_like(f);weight=np.zeros_like(f);sq=np.zeros_like(f)
     accepted=0
+    # Exact upper bound: the active core is a subset of this bounding box.
+    # Skip only lines that cannot possibly meet the original support threshold.
+    optimized=os.environ.get('SHARP_VR_STAB_LEGACY','0')!='1'
+    integral=cv2.integral(active.astype(np.uint8),sdepth=cv2.CV_32S) if optimized and len(order)>=32 else None
+    rejected_bounds=0; considered=0
     for j in order:
         length=float(lengths[j]);min_len=max(16.,min(w,h)*.045)
         if length<min_len:break
@@ -59,6 +65,9 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
         a=max(0,int(np.floor(min(x0,x1)-radius-1)));b=min(w,int(np.ceil(max(x0,x1)+radius+1))+1)
         c=max(0,int(np.floor(min(y0,y1)-radius-1)));d=min(h,int(np.ceil(max(y0,y1)+radius+1))+1)
         if b<=a or d<=c:continue
+        considered+=1
+        if integral is not None and int(integral[d,b])-int(integral[c,b])-int(integral[d,a])+int(integral[c,a])<max(8,int(length*.14)):
+            rejected_bounds+=1;continue
         yy,xx=strip_indices(a,b,c,d,x0,y0,ux,uy,radius+1);dx=xx-x0;dy=yy-y0
         if not len(xx):continue
         t=dx*ux+dy*uy;normal=-dx*uy+dy*ux
@@ -67,8 +76,8 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
         loc=f[yy,xx];kn=known[yy,xx];act=active[yy,xx]&core
         n=int(act.sum());nknown=int((kn&core).sum())
         if n<max(8,int(length*.14)) or n/max(1,nknown)<.14:continue
-        ts=t[act]
-        if np.ptp(ts)<max(6.,.12*length):continue
+        ts=t[act];span=np.ptp(ts)
+        if span<max(6.,.12*length):continue
         vals=loc[act];med=float(np.median(vals));sign=np.sign(med)
         if abs(med)<.15 or np.mean(vals*sign>0)<.88:continue
         mad=float(np.median(np.abs(vals-med)))
@@ -82,7 +91,8 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
         ld=depth[yy,xx];lv=dv[yy,xx];z=ld[act&lv]
         gate=np.ones(loc.shape,bool)
         if len(z)>=8:
-            zm=float(np.median(z));spread=float(np.percentile(z,75)-np.percentile(z,25))
+            if not optimized:
+                zm=float(np.median(z));spread=float(np.percentile(z,75)-np.percentile(z,25))
             # A slanted surface can have a depth gradient; compare against a
             # robust linear along-line depth prediction, not one global depth.
             zt=t[act&lv];bins=np.floor(zt/max(8.,length/8)).astype(int)
@@ -95,7 +105,10 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
                 slope=float(np.median(slopes)) if slopes else 0.
                 offset=float(np.median(z-slope*zt));err=np.abs(ld-(offset+slope*t))
                 err_seed=np.abs(z-(offset+slope*zt));tol=max(2.5,min(5.,2.5+float(np.median(err_seed))))
-            else:err=np.abs(ld-zm);tol=max(2.5,min(5.,2.5+spread))
+            else:
+                if optimized:
+                    zm=float(np.median(z));quartiles=np.percentile(z,[25,75]);spread=float(quartiles[1]-quartiles[0])
+                err=np.abs(ld-zm);tol=max(2.5,min(5.,2.5+spread))
             # Shift the immediate edge footprint coherently. Farther from the
             # edge, require compatibility with the observed surface depth.
             gate=(~lv)|(err<=tol)|(np.abs(normal)<=1.0)
@@ -106,7 +119,7 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
         # Coherent interior shift; smooth transition at endpoints and sides.
         # Use partial support when a line is mostly unobserved, but do not
         # attenuate the center of a well-supported line.
-        confidence=min(1.,n/max(1.,length*.30))*min(1.,np.ptp(ts)/max(1.,length*.22))
+        confidence=min(1.,n/max(1.,length*.30))*min(1.,span/max(1.,length*.22))
         ww=(taper*confidence*corridor*gate*(~contrary)).astype(np.float32)
         if not np.any(ww>.1):continue
         acc[yy,xx]+=ww*target;weight[yy,xx]+=ww;sq[yy,xx]+=ww*target*target;accepted+=1
@@ -119,7 +132,7 @@ def redistribute_packed(field, known, gray, depth, depth_valid, sx, sy, detector
     extra=acceleration.limit(extra,.65,sx,sy) if acceleration is not None else limit_component(extra,.65,sx,sy)
     out=np.clip(f+extra,-6.,6.).astype(np.float32)
     dif=np.abs(out-f);neighbor=max(float(np.max(np.abs(np.diff(extra,axis=k))))/spacing for k,spacing in ((0,sy),(1,sx)) if f.shape[k]>1)
-    return out,dict(seconds=time.perf_counter()-start,lines_detected=int(len(lines)),lines_accepted=accepted,
+    return out,dict(seconds=time.perf_counter()-start,lines_detected=int(len(lines)),lines_accepted=accepted,lines_considered=considered,lines_bound_rejected=rejected_bounds,
         extended_fraction=float(((~known)&(np.abs(out)>.12)).mean()),changed_fraction=float((dif>.05).mean()),
         mean_abs_ratio=float(np.abs(out).sum()/max(1e-6,np.abs(f).sum())),max_added_px=float(dif.max()),max_added_neighbor_delta_px=neighbor)
 

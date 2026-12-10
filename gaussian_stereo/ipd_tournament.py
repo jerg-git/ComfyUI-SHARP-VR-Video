@@ -24,7 +24,7 @@ class FastCoherence(RedistributionComparison):
             from .ipd_precompute import StereoPrecompute
             self.precomputer=StereoPrecompute(w,size,gpu=True)
 
-    def single(self,source,center,raw,shot_start=False,precomputed=None):
+    def single(self,source,center,raw,shot_start=False,precomputed=None,source_gray=None):
         start=time.perf_counter()
         if shot_start:
             # Preserve the original history policy; reset only paired confidence.
@@ -35,7 +35,7 @@ class FastCoherence(RedistributionComparison):
             if precomputed is None and self.precomputer is not None:
                 precomputed=self.precomputer(source,center,raw)
             if precomputed is None:
-                src=self.disp.gray(source);c=src if self.mode=='source' else self.disp.gray(center[:,:self.w]);rawgray=[self.disp.gray(raw[:,i*self.w:(i+1)*self.w]) for i in range(2)]
+                src=self.disp.gray(source) if source_gray is None else source_gray;c=src if self.mode=='source' else self.disp.gray(center[:,:self.w]);rawgray=[self.disp.gray(raw[:,i*self.w:(i+1)*self.w]) for i in range(2)]
                 stereo=None
             else:(src,c,rawgray),stereo=precomputed
             mid,dd=self.disp.apply(source,center,raw,prepared=(src,c,rawgray),precomputed_stereo=stereo)
@@ -69,11 +69,14 @@ class FastCoherence(RedistributionComparison):
             # Each eye has its own detector and, in CPU-parallel mode, its own
             # accelerator/counters. Temporal state is read-only until both finish.
             proposals=None
-            if getattr(self,'eye_pool',None) is not None:
+            if getattr(self,'eye_pool',None) is not None and not getattr(self,'serial_eyes',False):
                 future=self.eye_pool.submit(self._proposal,1)
                 try:left=self._proposal(0)
                 finally:right=future.result()
                 proposals=(left,right)
+            elif getattr(self,'eye_pool',None) is not None:
+                # Same per-eye accelerators, same history and proposal/compose order.
+                proposals=(self._proposal(0),self._proposal(1))
             for i in range(2):
                 f=self.disp.redistribution_fields[i][0];r=self.local.redistribution_fields[i]
                 new,s,pair,ws,hist=proposals[i] if proposals is not None else self._proposal(i);self.previous[i]=hist;stats.append(s);width.append(ws)

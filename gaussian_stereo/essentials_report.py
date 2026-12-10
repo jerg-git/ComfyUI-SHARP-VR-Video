@@ -42,7 +42,7 @@ class _SafeLogs(logging.Handler):
     PREFIXES = ('Factor qualification:', 'Factor native: reference=', 'Factor torch: reference=',
                 'CUDA covariance kernel: Jacobi selected', 'CUDA covariance kernel: SVD retained',
                 'Packed GPU export validated', 'Stabilization reference:', 'Stabilization backend:',
-                'Stabilization detail (s/frame):', 'Stabilization:', 'Renderer=', 'TensorRT stream:')
+                'Stabilization detail (s/frame):', 'Calibration:', 'Stabilization:', 'Renderer=', 'TensorRT stream:')
     def __init__(self, data):
         super().__init__(logging.INFO)
         self.data = data
@@ -65,6 +65,9 @@ def _environment():
     import importlib.metadata as md
     env = {'os': platform.system(), 'os_release': platform.release(), 'python': platform.python_version(),
            'torch': str(torch.__version__), 'cuda': torch.version.cuda, 'hip': getattr(torch.version,'hip',None)}
+    env.update(logical_cpu_count=os.cpu_count(), torch_intraop_threads=torch.get_num_threads(), torch_interop_threads=torch.get_num_interop_threads())
+    cv=sys.modules.get('cv2')
+    if cv is not None:env['opencv_threads']=cv.getNumThreads()
     for package in ('cupy-cuda12x','cupy-cuda13x','cupy','tensorrt-rtx','comfyui-frontend-package'):
         try: env[package] = md.version(package)
         except md.PackageNotFoundError: pass
@@ -74,9 +77,9 @@ def _environment():
             props = torch.cuda.get_device_properties(dev)
             env.update(gpu=props.name, vram_bytes=props.total_memory, compute_capability=list(torch.cuda.get_device_capability(dev)))
         except Exception: pass
-    allowed = ('SHARP_VR_SERIAL','SHARP_VR_PACKED','SHARP_VR_FACTOR_NATIVE','SHARP_VR_FACTOR_SOLVER','SHARP_VR_COV_KERNEL','SHARP_VR_SINGLE_CONTEXT','SHARP_VR_WORKER_LEGACY','SHARP_VR_BROWSER_LEGACY','SHARP_VR_TRT_STREAM','SHARP_VR_FAR_LEGACY','SHARP_VR_SIZE_LEGACY','SHARP_VR_THIN_SPLAT_FLOOR')
+    allowed = ('SHARP_VR_SERIAL','SHARP_VR_PACKED','SHARP_VR_FACTOR_NATIVE','SHARP_VR_FACTOR_SOLVER','SHARP_VR_COV_KERNEL','SHARP_VR_SINGLE_CONTEXT','SHARP_VR_WORKER_LEGACY','SHARP_VR_BROWSER_LEGACY','SHARP_VR_TRT_STREAM','SHARP_VR_FAR_LEGACY','SHARP_VR_SIZE_LEGACY','SHARP_VR_THIN_SPLAT_FLOOR','SHARP_VR_STAB_LEGACY','SHARP_VR_STAB_EYES')
     # Only known modes/numeric flags; never copy arbitrary environment values.
-    env['overrides'] = {k: os.environ[k] for k in allowed if os.environ.get(k) in ('0','1','auto','legacy','reference','torch','jacobi','native')}
+    env['overrides'] = {k: os.environ[k] for k in allowed if os.environ.get(k) in ('0','1','auto','legacy','reference','torch','jacobi','native','parallel','serial')}
     return env
 
 
@@ -114,12 +117,12 @@ def report_run(fn):
             return fn(*args, **kwargs)
         try:
             path, state, key = _report_path(bound.arguments)
-            data = {'schema': 1, 'version': '0.4.3', 'status': 'running', 'environment': _environment()}
+            data = {'schema': 2, 'version': '0.4.4', 'status': 'running', 'environment': _environment()}
         except Exception as exc:
             LOG.warning('[SHARP VR Video] Essentials report unavailable (%s); rendering continues', type(exc).__name__)
             return fn(*args, **kwargs)
         token = _ACTIVE.set(data); handler = _SafeLogs(data); root = logging.getLogger(); root.addHandler(handler)
-        start = time.perf_counter()
+        start = time.perf_counter(); cpu_start=time.process_time()
         try:
             result = fn(*args, **kwargs)
             data['status'] = 'complete'
@@ -129,6 +132,10 @@ def report_run(fn):
             raise
         finally:
             data['node_wall_seconds'] = time.perf_counter() - start
+            data['process_cpu_seconds']=time.process_time()-cpu_start
+            data['process_cpu_core_equivalents']=data['process_cpu_seconds']/max(data['node_wall_seconds'],1e-9)
+            cv=sys.modules.get('cv2')
+            if cv is not None:data['environment']['opencv_threads']=cv.getNumThreads()
             for name in ('cupy','tensorrt_rtx','cv2'):
                 module = sys.modules.get(name)
                 version = getattr(module,'__version__',None)

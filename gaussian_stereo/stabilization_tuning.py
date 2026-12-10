@@ -3,6 +3,7 @@ Three sample frames, isolated history, no global thread changes. Timing is a
 short proxy, not a long-run performance guarantee. Capture replay is discarded.
 """
 import math
+import os
 import time
 import logging
 from collections import deque
@@ -113,6 +114,8 @@ def grid_fits(base,candidate,target):
 def tune(image,w,h,capacity,raw_limit,infer,submit,finish,cancel,interrupt,clock=time.perf_counter):
     base,options=sizes(w,h,raw_limit);selected=Plan(base)
     if len(image)<3 or len(options)==1:
+        from .essentials_report import record as report_record
+        report_record(stabilization_calibration=dict(selected_size=list(base),selected_mode=selected.mode,reason='short_clip_or_one_grid',gpu_proposal_probe='not_run_short_clip_or_one_grid',trials={}))
         log.info('[SHARP VR Video] Calibration skipped: short clip or one feasible grid; preferred=%s/%s',base,selected.mode)
         return selected
     import cv2,torch
@@ -290,11 +293,34 @@ def tune(image,w,h,capacity,raw_limit,infer,submit,finish,cancel,interrupt,clock
             good=full['device']=='cpu' and numerical_ok(audit) and faster(selected_trial,full)
             stats_log[f'{selected.size[0]}x{selected.size[1]}:cpu_full_parallel']['accepted']=good
             if good:selected=Plan(selected.size,'cpu_full_parallel')
+        # Only within the existing calibration budget: assess existing GPU
+        # proposal path at the already selected grid, not a new quality setting.
+        if (os.environ.get('SHARP_VR_STAB_LEGACY')!='1' and torch.cuda.is_available()
+                and selected.mode=='cpu_parallel' and selected_trial is not None
+                and sample_size==selected.size and selected_reference['device']=='cuda'
+                and can_launch(max(1.5,selected_trial['wall']*1.5))):
+            try:
+                gpu=trial(selected.size,'reference');audit=difference_audit(selected_trial,gpu)
+                good=(gpu['device']=='cuda' and audit['exact'] and numerical_ok(audit)
+                      and comparable(selected_trial,gpu) and gpu['worker']<=selected_trial['worker']*.95
+                      and gpu['wall']<=selected_trial['wall']*.95)
+                record(selected.size,'reference_concurrent',gpu,audit['exact'],audit)
+                stats_log[f'{selected.size[0]}x{selected.size[1]}:reference_concurrent']['accepted']=good
+                if good:selected=Plan(selected.size,'reference')
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                interrupt()
+                stats_log[f'{selected.size[0]}x{selected.size[1]}:reference_concurrent']={'accepted':False,'error_type':type(exc).__name__}
     except TimeoutError as exc:reason=str(exc)
     finally:
         while pending:cancel(pending.popleft()[1])
         if primed is not None:primed.close()
         first_geometry=None
     interrupt()
+    from .essentials_report import record as report_record
+    gpu_trials=[v for k,v in stats_log.items() if k.endswith(':reference_concurrent')]
+    gpu_status=('accepted' if gpu_trials[-1].get('accepted') else 'not_accepted') if gpu_trials else ('disabled_legacy' if os.environ.get('SHARP_VR_STAB_LEGACY')=='1' else 'not_run_budget_device_or_selected_backend')
+    report_record(stabilization_calibration=dict(seconds=clock()-start, selected_size=list(selected.size),selected_mode=selected.mode,reason=reason,gpu_proposal_probe=gpu_status,trials=stats_log))
     log.info('[SHARP VR Video] Calibration: %.2fs, frames=%s, target=%.3fs/frame, concurrent trials=%s, selected=%dx%d/%s, reason=%s',clock()-start,[i+1 for i in indices],target,stats_log,*selected.size,selected.mode,reason)
     return selected

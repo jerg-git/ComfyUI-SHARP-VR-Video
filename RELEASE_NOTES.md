@@ -1,5 +1,14 @@
 # Release notes
 
+## v0.4.4 - Stabilization throughput candidate
+
+- Exact support-bound pruning and redundant calculation removal in stabilization proposals; no deliberate quality reduction.
+- Automatic backpressure-aware CPU eye scheduling between Meta Batch chunks, preserving temporal history and per-eye calculations.
+- Optional, bounded initial GPU-proposal qualification using sampled exact RGB parity, tight correction-field parity and concurrent speed gates.
+- Expanded Essentials report: per-chunk stabilization timings, queue waits, output writes, line/pair counts, CPU process usage, thread configuration and scheduling decisions. No extra diagnostic benchmark passes.
+
+No new mandatory dependencies or TensorRT engine rebuilds. Restart ComfyUI and hard-refresh renderer pages. Keep renderer visible and uncovered. Enable Essentials report and share the full JSONL for performance reports. This candidate has passed CPU regressions; RTX performance and long-video quality have not yet been verified. Existing initial calibration may spend part of its budget on the optional GPU trial.
+
 ## v0.4.3 — Renderer and performance diagnostics hotfix
 
 - New optional **Essentials report** on the Batch node: captures normal-run timings, covariance solver and fallback counts, actual backend, worker overlap, renderer visibility and launcher flag diagnostics without extra benchmark passes or footage.

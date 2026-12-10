@@ -2,6 +2,7 @@
 Keep ordered temporal estimates; avoid carrying old displacement/width targets.
 """
 import time
+import os
 import cv2
 import numpy as np
 from .ipd_tournament import FastCoherence
@@ -84,10 +85,11 @@ class LiteCoherence(FastCoherence):
                 return f,dict(changed_fraction=0.,lines_accepted=0,seconds=0.),None,dict(pairs_accepted=0,paired_fraction=0.,seconds=0.),None
         return super()._proposal(i)
     def single(self,source,center,raw,shot_start=False,precomputed=None):
-        if shot_start or (self.disp.prev_source is not None and cv2.absdiff(self.disp.gray(source),self.disp.prev_source).mean()>45):
+        source_gray=self.disp.gray(source) if os.environ.get('SHARP_VR_STAB_LEGACY','0')!='1' else None
+        if shot_start or (self.disp.prev_source is not None and cv2.absdiff(self.disp.gray(source) if source_gray is None else source_gray,self.disp.prev_source).mean()>45):
             self.lines_state=[None,None];self.low_activity=[0,0]
         self.actions=['none','none']
-        out,d=super().single(source,center,raw,shot_start,precomputed=None)
+        out,d=super().single(source,center,raw,shot_start,precomputed=None,source_gray=source_gray)
         if d['disparity']['reset'] and self.kind=='adaptive_lite':self.lines_state=[None,None];self.low_activity=[0,0]
         d['structure_actions']=list(self.actions);d['independent_residual']=self.kind!='disparity_lite';d['analysis_size']=list(self.size)
         return out,d
