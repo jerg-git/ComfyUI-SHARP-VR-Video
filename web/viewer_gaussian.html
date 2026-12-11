@@ -216,6 +216,21 @@
         const isSharedWorker = isBatchViewer && params.get("worker") === "1";
         window.__sharpBatchEventRendering = isBatchViewer;
 
+        // Base of the ComfyUI UI, derived from this page's own URL: the viewer is
+        // served at <base>/extensions/<name>/viewer_gaussian.html, so everything
+        // before "/extensions/", minus the origin, is the UI base. At the server
+        // root this is "" and the runtime URLs stay root-relative exactly as
+        // before; under a reverse-proxy path prefix (e.g. mounted at /comfyui/)
+        // they resolve against the mount instead of the proxy root.
+        const UI_BASE = (() => {
+            const idx = location.href.indexOf('/extensions/');
+            if (idx < 0) return '';
+            const base = location.href.slice(0, idx);
+            const origin = base.match(/^https?:\/\/[^/]+/);
+            return origin ? base.slice(origin[0].length) : base;
+        })();
+        const sharpUrl = (p) => UI_BASE + p;
+
         // DOM elements
         const canvas = document.getElementById('canvasLeft');
         const canvasRight = document.getElementById('canvasRight');
@@ -1956,7 +1971,7 @@
             async function poll() {
                 if (stopped) return;
                 try {
-                    const endpoint = '/sharp_vr_video_batch/next?worker=1&wait=1&wid=' + encodeURIComponent(workerId) + (SPLAT.PLYLoader.SupportsSharpPacked ? '&packed=1&multiview=1' + (typeof renderer?.renderProgram?.sharpDrawView==='function'?'&renderexp=1':'') : '') + (window.parent === window ? '&dedicated=1' : '') + (secondary ? '&secondary=1' : '') + (secondaryStarted ? '&secondary_started=1' : '') + (optimized ? '&optimized=1' : '') + '&visibility=' + encodeURIComponent(document.visibilityState || 'unknown') + '&browser=' + browser;
+                    const endpoint = sharpUrl('/sharp_vr_video_batch/next?worker=1&wait=1&wid=' + encodeURIComponent(workerId) + (SPLAT.PLYLoader.SupportsSharpPacked ? '&packed=1&multiview=1' + (typeof renderer?.renderProgram?.sharpDrawView==='function'?'&renderexp=1':'') : '') + (window.parent === window ? '&dedicated=1' : '') + (secondary ? '&secondary=1' : '') + (secondaryStarted ? '&secondary_started=1' : '') + (optimized ? '&optimized=1' : '') + '&visibility=' + encodeURIComponent(document.visibilityState || 'unknown') + '&browser=' + browser);
                     const response = await fetch(endpoint, {cache:'no-store'});
                     if (!response.ok) throw new Error('Polling HTTP ' + response.status);
                     const {job, want_secondary} = await response.json();
@@ -1980,7 +1995,7 @@
                                 try {
                                     const pixels = frame.getContext('2d').getImageData(0,0,frame.width,frame.height);
                                     timings.pixels = (performance.now()-start)/1000;
-                                    const raw = await fetch('/sharp_vr_video_batch/rgba/' + encodeURIComponent(job.id), {
+                                    const raw = await fetch(sharpUrl('/sharp_vr_video_batch/rgba/' + encodeURIComponent(job.id)), {
                                         method:'POST', headers:{'Content-Type':'application/octet-stream',
                                             'X-Sharp-Timings':JSON.stringify(timings)}, body:pixels.data
                                     });
@@ -1997,7 +2012,7 @@
                                 output = {png:image.split(',')[1],timings};
                             }
                         } catch (error) { output = {error:String(error.message || error)}; }
-                        if (!done) done = await fetch('/sharp_vr_video_batch/complete', {
+                        if (!done) done = await fetch(sharpUrl('/sharp_vr_video_batch/complete'), {
                             method:'POST', headers:{'Content-Type':'application/json'},
                             body:JSON.stringify({id:job.id,...output})
                         });
