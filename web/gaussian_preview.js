@@ -4,7 +4,7 @@
  * Modified from PozzettiAndrea/comfy-3d-viewers for this standalone stereo node.
  */
 
-import { app } from "../../../scripts/app.js";
+import { app } from "../../scripts/app.js";
 
 // Auto-detect extension folder name (detects the installed custom-node folder)
 const EXTENSION_FOLDER = (() => {
@@ -13,9 +13,24 @@ const EXTENSION_FOLDER = (() => {
     return match ? match[1] : "ComfyUI-SHARP-VR-Video";
 })();
 
+// Base of the ComfyUI UI, derived from this module's own URL: everything before
+// "/extensions/", minus the origin. At the server root this is "" and the runtime
+// URLs stay root-relative exactly as before; under a reverse-proxy path prefix
+// (e.g. mounted at /comfyui/) it makes them resolve against the mount instead of
+// the proxy root.
+const UI_BASE = (() => {
+    const url = import.meta.url;
+    const idx = url.indexOf('/extensions/');
+    if (idx < 0) return '';
+    const base = url.slice(0, idx);
+    const origin = base.match(/^https?:\/\/[^/]+/);
+    return origin ? base.slice(origin[0].length) : base;
+})();
+const sharpUrl = (p) => UI_BASE + p;
+
 console.log("[Gaussian Stereo] Loading extension...");
 
-const workerUrl = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-043`;
+const workerUrl = sharpUrl(`/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?batch=1&worker=1&v=sharp-043`);
 function startSharedRenderer(secondary = false) {
     // This belongs to the document, not to a graph or a DOM widget.
     const id = secondary ? 'sharp-vr-video-shared-renderer-2' : 'sharp-vr-video-shared-renderer';
@@ -118,7 +133,7 @@ app.registerExtension({
                 iframe.style.backgroundColor = "#1a1a1a";
 
                 // Point to gsplat.js HTML viewer (with cache buster)
-                iframe.src = `/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?v=` + Date.now();
+                iframe.src = sharpUrl(`/extensions/${EXTENSION_FOLDER}/viewer_gaussian.html?v=`) + Date.now();
 
                 // Create info panel
                 const infoPanel = document.createElement("div");
@@ -203,7 +218,7 @@ app.registerExtension({
                             formData.append('subfolder', '');
 
                             // Upload to ComfyUI backend
-                            const response = await fetch('/upload/image', {
+                            const response = await fetch(sharpUrl('/upload/image'), {
                                 method: 'POST',
                                 body: formData
                             });
@@ -285,11 +300,11 @@ app.registerExtension({
                             const parts = relPath.split('/');
                             const fname = parts.pop();
                             const subfolder = parts.join('/');
-                            filepath = `/view?filename=${encodeURIComponent(fname)}&type=${type}&subfolder=${encodeURIComponent(subfolder)}`;
+                            filepath = sharpUrl(`/view?filename=${encodeURIComponent(fname)}&type=${type}&subfolder=${encodeURIComponent(subfolder)}`);
                         } else {
                             // Fallback: use just the basename
                             const basename = normalized.split('/').pop();
-                            filepath = `/view?filename=${encodeURIComponent(basename)}&type=output&subfolder=`;
+                            filepath = sharpUrl(`/view?filename=${encodeURIComponent(basename)}&type=output&subfolder=`);
                         }
 
                         // Send URL to iframe — gsplat.js fetches directly with streaming
@@ -464,7 +479,7 @@ app.registerExtension({
                     if (launching) return;
                     launching = true;
                     try {
-                        const response = await fetch('/sharp_vr_video_batch/launch_renderer', {
+                        const response = await fetch(sharpUrl('/sharp_vr_video_batch/launch_renderer'), {
                             method: 'POST', headers: {'X-Sharp-Renderer-Launch': '1'},
                             credentials: 'same-origin', cache: 'no-store',
                         });
